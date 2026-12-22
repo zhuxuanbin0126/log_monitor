@@ -18,19 +18,24 @@
 └── temp/        发布暂存（发布或失败后清空）
 ```
 
-## 2. feed 服务
+## 2. nginx 下载与 feed 服务（8082）
 
-- 进程：`/usr/bin/python3 bin/feed_server.py --root /data/dept/testwork/log_monitor --port 8082 --bind 0.0.0.0`
-- 常驻：xuanbin 的 crontab 每分钟调用 `bin/feed_watchdog.sh`（开机自启 + 崩溃 1 分钟内拉起）。
-  服务器 `Linger=no`，用户级 systemd 会在登录会话结束被回收，因此不用 `systemctl --user`；也未走 sudo。
+- **nginx 8082 只读站点**：`bin/nginx-log-monitor.conf`，以 **xuanbin 身份**直接运行 `/usr/sbin/nginx -c <conf>`，
+  **不需要 sudo**（服务器无 root 账号、Linger=no）。监听 `0.0.0.0:8082`，仅放行 `127.0.0.1` 与 `192.168.0.0/16`，
+  不列目录，仅服务 `feed/ releases/ patches/ installers/`，`source/ bin/ state/ logs/ temp/` 与点路径一律 404。
+- 常驻：xuanbin 的 crontab 每分钟调用 `bin/feed_watchdog.sh`（开机自启 + 崩溃 1 分钟内拉起），PID 写 `logs/nginx.pid`。
+- 启动/恢复：`bash /data/dept/testwork/log_monitor/bin/feed_watchdog.sh`；停服：`kill $(cat logs/nginx.pid)` 并删除 crontab 行。
 - 健康检查（Windows 本机）：
   ```powershell
-  curl.exe -sS -D- -o NUL http://192.168.1.23:8082/feed/manifest.json          # 200 + Accept-Ranges: bytes
+  curl.exe -sS -D- -o NUL http://192.168.1.23:8082/feed/manifest.json          # 200 + Accept-Ranges: bytes (Server: nginx)
   curl.exe -sS -D- -o NUL -H "Range: bytes=0-99" http://192.168.1.23:8082/feed/manifest.json   # 206 + Content-Range
   ```
-- 停止/查看：`ssh xuanbin@192.168.1.23 "cat /data/dept/testwork/log_monitor/logs/feed_server.pid"`；
-  杀该 PID 后 watchdog 会再拉起；要长期停服需先 `crontab -e` 删掉 feed_watchdog 行。
-- 可选升级为 root 级 systemd：`deploy/server/log-monitor-feed.service`（命令见文件头注释；装完删掉 crontab 行）。
+- 下载直链（当前版本 `1.0.7.1`）：
+  - 安装版（推荐）：`http://192.168.1.23:8082/installers/log_monitor-1.0.7.1-setup.exe`
+  - 绿色版 ZIP：`http://192.168.1.23:8082/installers/log_monitor_1.0.7.1_win64.zip`
+  - 增量包：`http://192.168.1.23:8082/patches/1.0.7.0__1.0.7.1.zip`
+- 可选升级为系统级 root nginx（需要你在终端执行 sudo）：把 `bin/nginx-log-monitor.conf` 的 server 段拷进
+  `/etc/nginx/conf.d/log-monitor-feed.conf`，先停掉 xuanbin 的 nginx 并删除 crontab 行，再 `sudo nginx -t && sudo nginx -s reload`。
 
 ## 3. 在线 / 增量更新契约
 
@@ -88,7 +93,7 @@
   公钥在服务器 `xuanbin` 的 `~/.ssh/authorized_keys`（注释 `log-monitor-release`）；
   本机 `~/.ssh/config` 的 `Host 192.168.1.23` 段指定 User xuanbin 与该 IdentityFile。
 - 注意：push 只带已提交历史；当前 deploy/ 下的脚本与测试需按正常流程 commit 后才会进入 server 源码存档。
-  首次存档已推送 `main`（f63b112）与全部本地 tag（stable-2026-10-19、v1.0.6.0/6.2/6.3）。
+  源码存档已推送 `main`（当前 1.0.7.1 提交）与全部本地 tag。
 
 ## 6. 首次部署 / 恢复
 
@@ -101,23 +106,35 @@ bash /data/dept/testwork/log_monitor/bin/bootstrap_server.sh   # 建目录/初�
   把 `.pub` 追加到 xuanbin 的 `~/.ssh/authorized_keys`，并保留本机 `~/.ssh/config` 的 Host 段。
 - 服务器 **不要** 手动改 `state/current`、`feed/manifest.json`；一律走 publish / rollback 脚本。
 
-## 7. 已验证 / 未覆盖
+## 7. 客户端更新器与安装/卸载
+
+- 客户端模块 `business/update/`（零 Qt、仅标准库 + 已有 cryptography）：启动检查并后台下载变化文件、Range 断点续传、
+  sha256 校验、磁盘预检、journal 应用与失败回滚、异常中断恢复、可选 Ed25519 验签与 `X-Feed-Token`；
+  菜单「帮助 → 检查更新...」可手动检查。更新在下次启动最早处（`main.py` 调 `apply_pending_update`）应用，重启生效。
+- 本地配置 `.update_state/update-settings.json`（属禁覆盖层），环境变量前缀 `LOG_MONITOR_UPDATE_*`。
+- 安装版 `installer/build_installer.py` + `installer/log_monitor.iss`（Inno Setup 6）：
+  ```powershell
+  .venv\Scripts\python.exe installer\build_installer.py   # 产物 temp_work\_installer_out\log_monitor-1.0.7.1-setup.exe
+  ```
+  用户级安装到 `%LOCALAPPDATA%\Programs\log_monitor`（保证程序目录可写以支撑增量更新），含开始菜单/桌面快捷方式与卸载项；
+  卸载仅按可执行文件路径归属停止本安装目录进程，并询问是否删除 `output/` 等运行数据（`/DELETEDATA=1` 强制删、`/KEEPDATA=1` 强制保留）。
+- 发布时带安装版：`python deploy/publish_to_server.py --setup-exe temp_work\_installer_out\log_monitor-1.0.7.1-setup.exe`。
+
+## 8. 已验证 / 未覆盖
 
 已验证（2026-12-22）：
 
-- `feed/manifest.json` HTTP 200、version=1.0.7.0、file_count=39；下载 README.md 的 sha256 与清单一致。
-- Range：`bytes=0-99` → 206 + `Content-Range: bytes 0-99/6269`；越界 → 416；installer zip Range 206。
-- 白名单：`/source/...`、`/bin/...`、`/state/current`、目录列表均 404。
-- `verify_feed.sh`：`[verify] OK 版本 1.0.7.0：39 个文件 size/sha256 全部一致`；installer zip sha256 与本地一致。
-- watchdog：杀死 feed_server 后手动触发 `bin/feed_watchdog.sh`，新 PID 拉起并恢复 `manifest_http=200`；crontab 行已写入。
-- 增量/回滚 E2E（服务器临时 scratch root，已清理）：1.0.0 → 1.0.1 时 changes `+1 ~1 -1`、`download_count=2`、
-  patch 仅含 added+changed；verify OK；rollback 1.0.1→1.0.0→1.0.1 两向均 OK 且 verify OK。
-- 三端推送：`git push --dry-run main` 以及 `--dry-run github|gitee|server main` 均得到 3 条 `Everything up-to-date`。
-- 源码存档：`git ls-remote server` 的 main = 本地 HEAD `f63b112`，4 个 tag 均已同步。
-- 本地 pytest：`tests/test_release_feed_server.py` 3 passed（manifest/增量/patch、feed Range/白名单/token、发布脚本文件收集）。
+- nginx 8082：`Server: nginx`，manifest 200 + `Accept-Ranges: bytes`；Range `bytes=0-99` → 206 + `Content-Range: bytes 0-99/6269`；
+  越界 → 416；下载 README.md 的 sha256 与清单一致；`/source`、`/bin`、`/state/current`、`/logs`、目录列表均 404。
+- `verify_feed.sh`：`[verify] OK 版本 1.0.7.1：40 个文件 size/sha256 全部一致`；增量包 `patches/1.0.7.0__1.0.7.1.zip` 校验通过。
+- 真实 feed 客户端 E2E：从 1.0.7.0 目录启动更新器，只下载 `changes_1.0.7.1.json` 中的 7 个变化文件，
+  `apply_pending_update` 应用至 1.0.7.1，exe sha256 与清单一致，再次 `startup_check` 返回「已是最新版本」。
+- 安装版静默安装/卸载冒烟：17 个顶层文件与 `tools/bin/adb.exe` 就位，卸载后程序目录与 HKCU 卸载注册表项清除。
+- pytest：`417 passed, 1 skipped`（含 `tests/test_client_updater.py` 4 项、`tests/test_release_feed_server.py` 3 项）；pylint errors-only 通过。
+- 三端推送：`git push` 已实际推送 `f63b112..6fbd5b9` 至 GitHub、Gitee、192.168.1.23 bare 仓；后续 `git push` 三端同效。
+- watchdog：nginx 进程被拉起后 8082 监听正常；crontab 行仍为 `* * * * * /data/dept/testwork/log_monitor/bin/feed_watchdog.sh >/dev/null 2>&1`。
 
 未覆盖：
 
-- 客户端更新器（log_monitor 内没有 update 模块）尚未实现；无自动升级。
-- 生产仅发布基线 1.0.7.0，`patches/` 为空；增量包在下一个版本 `publish_to_server.py --patch` 时产生。
-- 无 manifest 签名、无 token；无 root 级 systemd 单元（当前 cron watchdog）。
+- 默认未启用 manifest 签名与 token（内网使用）；需要验签时生成 Ed25519 密钥对、服务端 `--sign` 并在客户端配置 `public_key_path`。
+- 运行中的 exe 替换需重启软件；未做热替换。

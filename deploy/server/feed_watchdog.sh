@@ -1,47 +1,40 @@
 #!/usr/bin/env bash
-# log_monitor feed 看门狗：由 xuanbin 的 crontab 每分钟调用；feed_server 不在就拉起。
-# 服务器无 root 账号、Linger=no，用户级 systemd 会在登录会话结束后被回收，因此用 cron 常驻。
+# log_monitor nginx 看门狗：xuanbin crontab 每分钟调用；nginx 不在就拉起。
+# 服务器无 root 账号、Linger=no，因此用用户级 nginx + cron 保活（无需 sudo）。
 set -u
 ROOT="/data/dept/testwork/log_monitor"
 PORT="8082"
-BIND="0.0.0.0"
-PY="/usr/bin/python3"
-SERVER="$ROOT/bin/feed_server.py"
-PIDFILE="$ROOT/logs/feed_server.pid"
-LOG="$ROOT/logs/feed.log"
-PATTERN="$PY $SERVER --root $ROOT --port $PORT --bind $BIND"
+NGINX="/usr/sbin/nginx"
+CONF="$ROOT/bin/nginx-log-monitor.conf"
+PIDFILE="$ROOT/logs/nginx.pid"
+LOG="$ROOT/logs/nginx.error.log"
 
-mkdir -p "$ROOT/logs"
+mkdir -p "$ROOT/logs" "$ROOT/temp"
 
-is_feed_pid() {
+is_nginx_pid() {
   local pid="$1"
   [[ -n "$pid" && "$pid" =~ ^[0-9]+$ ]] || return 1
   kill -0 "$pid" 2>/dev/null || return 1
-  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$SERVER"
+  tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null | grep -qF "$CONF"
 }
 
 if [[ -f "$PIDFILE" ]]; then
   pid="$(cat "$PIDFILE" 2>/dev/null || true)"
-  if is_feed_pid "$pid"; then
+  if is_nginx_pid "$pid"; then
     exit 0
   fi
 fi
 
-# PID 文件丢失但进程仍在：按完整启动参数找回，只匹配本项目固定路径。
-existing="$(pgrep -f "$PATTERN" 2>/dev/null | head -1 || true)"
-if [[ -n "$existing" ]]; then
-  printf '%s' "$existing" > "$PIDFILE"
-  exit 0
+if ! "$NGINX" -t -c "$CONF" >> "$LOG" 2>&1; then
+  echo "$(date -u +%FT%TZ) [watchdog] nginx -t 失败：$CONF" >> "$LOG"
+  exit 1
 fi
-
-cd "$ROOT" || exit 1
-nohup "$PY" "$SERVER" --root "$ROOT" --port "$PORT" --bind "$BIND" >> "$LOG" 2>&1 < /dev/null &
-new_pid=$!
-printf '%s' "$new_pid" > "$PIDFILE"
+"$NGINX" -c "$CONF" >> "$LOG" 2>&1
 sleep 1
-if is_feed_pid "$new_pid"; then
-  echo "$(date -u +%FT%TZ) [watchdog] started feed_server pid=$new_pid"
+pid="$(cat "$PIDFILE" 2>/dev/null || true)"
+if is_nginx_pid "$pid"; then
+  echo "$(date -u +%FT%TZ) [watchdog] started nginx pid=$pid port=$PORT"
   exit 0
 fi
-echo "$(date -u +%FT%TZ) [watchdog] start FAILED pid=$new_pid (see $LOG)" >&2
+echo "$(date -u +%FT%TZ) [watchdog] nginx 启动失败（见 $LOG）" >&2
 exit 1
