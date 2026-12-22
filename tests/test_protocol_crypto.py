@@ -135,6 +135,53 @@ def test_extract_exec_result_rejects_non_success_and_bad_shape():
     assert extract_exec_result(None) is None
 
 
+def test_extract_exec_result_keeps_failed_exec_details():
+    """kExecuteFailed 带 data 时必须保留原因（A6L 无 su）：不能再当「通道不可用」。"""
+    parsed = {"module": "Command", "reply": {
+        "method": "exec", "result": "kExecuteFailed",
+        "data": {"input": "id", "exitCode": -1,
+                 "error": 'Cannot run program "su": error=2, No such file or directory'}}}
+    result = extract_exec_result(parsed)
+    assert result is not None
+    assert result.exit_code == -1
+    assert "Cannot run program" in (result.error or "")
+
+
+def test_exec_command_triple_retries_with_sh_when_su_missing(monkeypatch):
+    """设备没有 su → 同一条命令改用 sh 再执行一次（命令体没跑过，重试无副作用）。"""
+    from service.protocol import command_query
+
+    calls = []
+
+    def fake_exec(host, command, *, start="su", **kwargs):
+        calls.append(start)
+        if start == "su":
+            return command_query.ExecResult(
+                input=command, exit_code=-1,
+                error='Cannot run program "su": error=2, No such file or directory')
+        return command_query.ExecResult(input=command, exit_code=0, output="ok\n")
+
+    monkeypatch.setattr(command_query, "exec_command", fake_exec)
+    assert command_query.exec_command_triple("10.0.0.1", "date") == ("ok", "", 0)
+    assert calls == ["su", "sh"]
+
+
+def test_exec_command_triple_does_not_retry_real_command_failure(monkeypatch):
+    """命令自身返回非 0（不涉及 su/sh）→ 不重试、不掩盖真实退出码。"""
+    from service.protocol import command_query
+
+    seen = []
+
+    def fake_exec(host, command, *, start="su", **kwargs):
+        seen.append(start)
+        return command_query.ExecResult(input=command, exit_code=2, error="No such file")
+
+    monkeypatch.setattr(command_query, "exec_command", fake_exec)
+    out, err, code = command_query.exec_command_triple("10.0.0.1", "cat /nope")
+    assert (out, err, code) == ("", "No such file", 2)
+    assert seen == ["su"]
+
+
 def test_line_count_from_output():
     assert line_count_from_output(ExecResult(exit_code=0, output="12\n")) == 12
     assert line_count_from_output(ExecResult(exit_code=0, output="  7")) == 7

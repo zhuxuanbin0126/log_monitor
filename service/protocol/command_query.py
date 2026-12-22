@@ -111,25 +111,49 @@ def _to_int(value: Any) -> int:
 
 
 def extract_exec_result(parsed: Optional[dict]) -> Optional[ExecResult]:
-    """从 Command.exec 回复中提取 ``data``；结构不符或非成功时返回 None。"""
+    """从 Command.exec 回复中提取 ``data``；结构不符返回 None。
+
+    **kExecuteFailed 也返回结果**（带真实 exitCode/error）：设备明确回复了「执行失败」
+    （如 A6L 实机无 ``su`` → ``Cannot run program "su": error=2``），这与「通道不可用」
+    是两回事。此前一律返回 None，导致上层把它当成通道不可用而无法据此判断/回退
+    （现场表现为「发送节目成功但画面不变」）。
+    """
     if not isinstance(parsed, dict) or parsed.get("module") != "Command":
         return None
     reply = parsed.get("reply")
     if not isinstance(reply, dict):
         return None
-    if reply.get("result") != "kSuccess":
-        logger.debug("Command.exec 非成功应答: result=%s errorMsg=%s",
-                     reply.get("result"), reply.get("errorMsg"))
-        return None
     data = reply.get("data")
     if not isinstance(data, dict):
+        if reply.get("result") != "kSuccess":
+            logger.debug("Command.exec 非成功应答且无 data: result=%s errorMsg=%s",
+                         reply.get("result"), reply.get("errorMsg"))
         return None
-    return ExecResult(
+    result = ExecResult(
         input=data.get("input"),
         exit_code=_to_int(data.get("exitCode")),
         output=data.get("output") or "",
         error=data.get("error"),
     )
+    return result
+
+
+_NO_EXEC_SHELL_MARKERS = (
+    'cannot run program "su"',
+    "su: not found",
+    "su: inaccessible or not found",
+    "cannot run program \"sh\"",
+    "sh: not found",
+)
+"""设备缺少可执行 shell（实测 A6L 无 su）时的报错特征。"""
+
+
+def _missing_su(result: Optional[ExecResult]) -> bool:
+    """该失败是否属于「设备没有 su，命令根本没跑起来」。"""
+    if result is None or result.exit_code == 0:
+        return False
+    detail = (result.error or result.output or "").lower()
+    return any(marker in detail for marker in _NO_EXEC_SHELL_MARKERS)
 
 
 def exec_command(host: str, command: str, *, start: str = PROTOCOL_EXEC_START,
@@ -183,6 +207,13 @@ def exec_command_triple(host: str, command: str, *, working_dir: Optional[str] =
     script = f'cd {working_dir} && {command}' if working_dir else command
     result = exec_command(host, script, start=start, async_run=async_run, port=port,
                           connect_timeout=connect_timeout, recv_timeout=recv_timeout)
+    if _missing_su(result):
+        # 设备没有 su（A6L 实测）→ 同一命令改用 sh 再执行一次。
+        # 该失败发生在启动 shell 阶段，命令体没有跑过，重试无副作用。
+        retry = exec_command(host, script, start="sh", async_run=async_run, port=port,
+                             connect_timeout=connect_timeout, recv_timeout=recv_timeout)
+        if retry is not None:
+            result = retry
     if result is None:
         return None
     if result.exit_code == 0:

@@ -24,6 +24,43 @@ class ScreenshotService:
     """设备截图业务服务类"""
 
     @staticmethod
+    def find_latest_screenshot(device_id, directories):
+        """在多个截图存档目录里找该设备**最新**的一张；没有返回 ``None``。
+
+        「截图」任务（默认 ``./screenshot``）与「监控」（界面可配的截图目录）落盘
+        目录不同，预览要两边都看得到，故按目录列表逐个扫。
+        """
+        latest = None
+        for directory in directories or []:
+            device_dir = os.path.join(directory or "", device_id)
+            if not device_dir or not os.path.isdir(device_dir):
+                continue
+            for name in os.listdir(device_dir):
+                if not name.lower().endswith((".jpg", ".jpeg", ".png")):
+                    continue
+                path = os.path.join(device_dir, name)
+                if not os.path.isfile(path):
+                    continue
+                if latest is None or os.path.getmtime(path) > os.path.getmtime(latest):
+                    latest = path
+        return latest
+
+    @staticmethod
+    def capture_protocol_only(device_id, ip, screenshot_path="./screenshot") -> OperationResult:
+        """**只走协议截图**（ReadBack ScreenShot），不回落 adb。
+
+        命名与落盘沿用既有截图逻辑：``<目录>/<设备ID>/<设备ID>_<时间戳>.jpg``。
+        """
+        device_dir = os.path.join(screenshot_path, device_id)
+        os.makedirs(device_dir, exist_ok=True)
+        timestamp = datetime.now().strftime('%Y_%m_%d_%H_%M_%S')
+        target_file = os.path.join(device_dir, f"{device_id}_{timestamp}.jpg")
+        if ScreenshotService._try_protocol_screenshot(ip, target_file):
+            return OperationResult(True, data=target_file.replace('\\', '/'))
+        return OperationResult(
+            False, error=f"设备 {device_id} 协议截图不可用（不支持协议或协议通道未连通）")
+
+    @staticmethod
     def _try_protocol_screenshot(ip, target_file) -> bool:
         """协议截图并落盘；成功返回 True（失败返回 False，由调用方回落 adb）。"""
         try:

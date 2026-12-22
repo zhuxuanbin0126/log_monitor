@@ -66,6 +66,69 @@ def test_android_transport_does_not_rerun_failed_command_on_other_channels(monke
     assert result == ('partial', 'boom', 3)
 
 
+def test_android_transport_falls_back_to_adb_when_protocol_cannot_exec(monkeypatch):
+    """协议 exec 跑不起来（无 su / 权限不足）→ 回落 adb，而不是直接认输。
+
+    现场 A6L：`Cannot run program "su"`，且非 root 访问 0700 的 MagicPlayer 目录
+    `Permission denied` —— 这类失败命令体没执行过，必须换 adb(root) 重跑。
+    """
+    monkeypatch.setattr(
+        transports, 'exec_command_triple',
+        lambda *a, **k: ('', 'Cannot run program "su": error=2', -1))
+    monkeypatch.setattr(transports.ADBDeviceManager, 'should_use_adb', lambda _id: False)
+    monkeypatch.setattr(
+        transports.ADBDeviceManager, 'ensure_adb_connected',
+        lambda ip, password, device_id: (True, 'serial-1'),
+    )
+    monkeypatch.setattr(
+        transports.ADBDeviceManager, 'execute_adb_command',
+        lambda ip, serial, command: ('adb-out', '', 0),
+    )
+
+    result = AndroidTransport('H16-00-0001').execute('192.168.1.10', 'pwd', 'am start -S x')
+    assert result == ('adb-out', '', 0)
+
+
+def test_android_transport_falls_back_to_ssh_when_protocol_cannot_exec_and_adb_unavailable(monkeypatch):
+    """协议跑不动且 adb 也连不上 → 落到 SSH 兜底。"""
+    monkeypatch.setattr(
+        transports, 'exec_command_triple',
+        lambda *a, **k: ('', 'ls: /data/media/0/MagicPlayer: Permission denied', 1))
+    monkeypatch.setattr(transports.ADBDeviceManager, 'should_use_adb', lambda _id: False)
+    monkeypatch.setattr(
+        transports.ADBDeviceManager, 'ensure_adb_connected',
+        lambda ip, password, device_id: (False, ''),
+    )
+    monkeypatch.setattr(
+        transports.SshTransport, 'execute',
+        lambda self, ip, password, command, base_dir='.': ('ssh-out', '', 0),
+    )
+
+    result = AndroidTransport('H16-00-0001').execute('192.168.1.10', 'pwd', 'ls /x')
+    assert result == ('ssh-out', '', 0)
+
+
+def test_android_transport_prefer_root_goes_straight_to_adb(monkeypatch):
+    """prefer_root=True：写应用私有节目目录的命令必须先用 adb(root)，不试协议。"""
+    protocol_calls = []
+    monkeypatch.setattr(
+        transports, 'exec_command_triple',
+        lambda *a, **k: protocol_calls.append(a) or ('should-not-happen', '', 0))
+    monkeypatch.setattr(
+        transports.ADBDeviceManager, 'ensure_adb_connected',
+        lambda ip, password, device_id: (True, 'serial-1'),
+    )
+    monkeypatch.setattr(
+        transports.ADBDeviceManager, 'execute_adb_command',
+        lambda ip, serial, command: ('adb-root-out', '', 0),
+    )
+
+    result = AndroidTransport('A6L-00-A0001').execute(
+        '192.168.1.10', 'pwd', 'tar -zxf x -C y', '.', prefer_root=True)
+    assert result == ('adb-root-out', '', 0)
+    assert protocol_calls == []
+
+
 def test_ssh_transport_uses_paramiko_when_available(monkeypatch):
     class FakeChannel:
         @staticmethod

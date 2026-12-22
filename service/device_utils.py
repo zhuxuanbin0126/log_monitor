@@ -146,6 +146,26 @@ def tools_status(names=None):
 
 
 # 定义Android设备类型列表
+STORAGE_RAW_ROOT = "/data/media/0"
+STORAGE_FUSE_ROOT = "/storage/emulated/0"
+
+
+def fuse_storage_path(path):
+    """Android raw 视角 ``/data/media/0/...`` → 播放器实际访问的 FUSE 视角路径。
+
+    现场 A3L 实证：root 直接改写 ``/data/media/0/MagicPlayer`` 会绕过 FUSE，
+    播放器经 ``/storage/emulated/0/MagicPlayer`` 仍读到旧视图；重启时旧节目还会被
+    回写覆盖新解压文件。写节目必须走 FUSE 路径，两个视角才会同步。
+    """
+    normalized = (path or "").replace("\\", "/")
+    if normalized == STORAGE_RAW_ROOT:
+        return STORAGE_FUSE_ROOT
+    prefix = STORAGE_RAW_ROOT + "/"
+    if normalized.startswith(prefix):
+        return STORAGE_FUSE_ROOT + normalized[len(STORAGE_RAW_ROOT):]
+    return path
+
+
 ANDROID_DEV_TYPES = ['A3L', 'A4L', 'A5L', 'A6L', 'A7', 'A8', 'B6L', 'B8L', 'C16H', 'H4K', 'H6', 'H8', 'H16', 'H20']
 # 定义Linux设备类型列表
 LINUX_DEV_TYPES = ['C08L', 'C16L', 'D16', 'D36', 'Q910']

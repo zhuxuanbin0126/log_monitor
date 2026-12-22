@@ -439,14 +439,18 @@ class ToolService:
         """通过adb shell执行命令 (仅用于Android设备)"""
         return ADBService.shell_command(ip, password, command_script)
     @staticmethod
-    def execute_command(device_id, ip, password, command_script, base_dir="."):
+    def execute_command(device_id, ip, password, command_script, base_dir=".", prefer_root=False):
         """
         统一的远程命令执行接口，根据设备类型自动选择传输实现。
         对于 Android 设备且网络 ADB 已成功开启的，使用 adb -s [serial] 执行；
         ADB 不可用时回退到 SSH。
+
+        ``prefer_root=True``：该命令必须 root 才能执行（如写
+        ``/data/media/0/MagicPlayer`` 这类 0700 属主应用的目录）→ Android 走 adb(root) 优先。
         """
         from .transports import get_transport
-        return get_transport(device_id).execute(ip, password, command_script, base_dir)
+        return get_transport(device_id).execute(ip, password, command_script, base_dir,
+                                                prefer_root=prefer_root)
 
     
     @staticmethod

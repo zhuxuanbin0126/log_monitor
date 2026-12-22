@@ -241,6 +241,20 @@ class ProtocolQueryService:
         """该设备当前是否可用协议通道（有缓存结论时直接返回）。"""
         return self.get_status(host) is not None
 
+    def cached_supported(self, host: str) -> Optional[bool]:
+        """只读缓存里的协议支持面结论；未缓存/已过期返回 ``None``（不发网络请求）。
+
+        供 UI 在勾选变化时立即决定按钮状态：命中缓存直接启用/置灰，
+        未缓存时由调用方另起后台探测，避免在 GUI 线程等协议超时。
+        """
+        if not host:
+            return None
+        with self._lock:
+            entry = self._cache.get(host)
+        if entry is None or entry[0] <= time.monotonic():
+            return None
+        return entry[1] is not None
+
     def invalidate(self, host: Optional[str] = None) -> None:
         """清除缓存：指定 host 只清该设备，为 None 时清空全部。"""
         with self._lock:

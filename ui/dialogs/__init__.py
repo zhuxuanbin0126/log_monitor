@@ -3,4 +3,6 @@
 
 from .clear_history_dialog import ClearHistoryDialog
 from .count_init_dialog import CountInitConfirmDialog
+from .program_parse_dialog import ProgramParseDialog
+from .screenshot_preview_dialog import ScreenshotPreviewDialog
 from .upgrade_dialog import UpgradeConfirmDialog

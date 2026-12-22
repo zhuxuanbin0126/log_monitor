@@ -7,6 +7,7 @@ import time
 import os
 import threading
 from typing import Dict, Optional, Tuple
+from service.device_utils import fuse_storage_path
 from service.tool_service import ToolService
 from service.data_processing_service import DataProcessingService
 from service.file_service import FileService
@@ -368,6 +369,10 @@ class DeviceMonitorService:
                 )
             
             remote_dir = upgrade_config["remote_dir"]
+            if ToolService.is_android_device(device_id):
+                # root 直接写 /data/media/0 绕过 FUSE：播放器经 /storage/emulated/0
+                # 仍看到旧节目，重启时还会把旧节目回写覆盖刚解压的文件（现场 A3L）。
+                remote_dir = fuse_storage_path(remote_dir)
             restart_cmd = upgrade_config.get("restart_cmd", "")
             pre_commands = upgrade_config.get("pre_commands", [])
             program_name = upgrade_config["program_name"].replace("{model}", dev_type_prefix)
@@ -382,9 +387,9 @@ class DeviceMonitorService:
             if not os.path.exists(local_program):
                 return OperationResult(False, error=f"设备节目不存在，请检查: {local_program}")
             
-            # 执行前置命令
+            # 执行前置命令（写的是应用私有节目目录 → 必须 root：Android 走 adb(root)）
             for cmd in pre_commands:
-                ToolService.execute_command(device_id, ip, password, cmd, ".")
+                ToolService.execute_command(device_id, ip, password, cmd, ".", prefer_root=True)
             
             # 推送节目文件（Linux 走 SFTP 复用连接，Android 走 adb push）
             stdout, stderr, returncode = ToolService.push_file(
@@ -395,17 +400,21 @@ class DeviceMonitorService:
             if stderr:
                 logger.info("设备 %s 推送节目完成但有提示: %s", device_id, stderr)
             
-            # 解压 + 清理压缩包合并为**一条**命令（少一次往返；解压失败不重启播放器）
+            # 解压 + 清理压缩包合并为**一条**命令（少一次往返；解压失败不重启播放器）。
+            # prefer_root=True：MagicPlayer 是 0700 属主应用的目录，
+            # 非 root 的协议 exec 会 Permission denied（现场「画面不变」的直接原因）；
+            # Android 的 remote_dir 已换成 FUSE 路径，写入才对播放器可见。
             extract_cmd = (f"tar -zxf {remote_dir}/project.tar.gz -C {remote_dir} "
                            f"&& rm -f {remote_dir}/project.tar.gz")
             stdout, stderr, returncode = ToolService.execute_command(
-                device_id, ip, password, extract_cmd, ".")
+                device_id, ip, password, extract_cmd, ".", prefer_root=True)
             if returncode != 0:
                 return OperationResult(
                     False, error=f"{device_id} 解压节目失败 - {stderr or '返回码 %s' % returncode}")
             
-            # 重启播放器
-            ToolService.execute_command(device_id, ip, password, restart_cmd, ".")
+            # 重启播放器（am start -S 同样需要 root 才能停掉属主应用的进程）
+            ToolService.execute_command(device_id, ip, password, restart_cmd, ".",
+                                        prefer_root=True)
             return OperationResult(True, data=f"{device_id} 更新节目成功,重启播放器")
         except Exception as e:
             return OperationResult(False, error=f"{device_id} 更新节目失败 - {str(e)}")

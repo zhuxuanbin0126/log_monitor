@@ -14,6 +14,7 @@
 - :mod:`service.protocol.query_service`  设备状态查询与支持面缓存
 - :mod:`service.protocol.file_receive`   设备→PC 文件下载帧通道（0x8001/0x8003/0x8005）
 - :mod:`service.protocol.readback_query` ReadBack 回读（协议截图）
+- :mod:`service.protocol.playtask`   PlayTask 节目下发会话（结构 + Socket 素材上传）
 """
 
 from .command_query import (
@@ -42,6 +43,10 @@ from .set_query import (
 from .set_time import (
     BEIJING_TIME_ZONE, DEFAULT_NTP_HOSTS, build_time_message, set_time,
 )
+from .playtask import (
+    PlayTaskCancelled, PlayTaskError, PlayTaskFile, PlayTaskResult,
+    PlayTaskSession, send_play_task,
+)
 
 __all__ = [
     'DEFAULT_VERSION', 'build_envelope', 'new_uuid',
@@ -57,5 +62,7 @@ __all__ = [
     'READBACK_TARGET_SCREENSHOT', 'SCREENSHOT_FILE_OPTIONS', 'FILE_TRANSFER_MODE_SOCKET',
     'build_readback_message', 'query_screenshot', 'screenshot_supported',
     'set_time', 'build_time_message', 'BEIJING_TIME_ZONE', 'DEFAULT_NTP_HOSTS',
+    'PlayTaskCancelled', 'PlayTaskError', 'PlayTaskFile', 'PlayTaskResult',
+    'PlayTaskSession', 'send_play_task',
 ]
 

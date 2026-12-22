@@ -19,10 +19,18 @@ class ControlPanel(QWidget):
     start_monitor_clicked = Signal(int, bool, bool, bool, bool, str)
     stop_monitor_clicked = Signal()
     query_selected_clicked = Signal(str)
+    export_program_clicked = Signal()
+    """节目导出（发送节目的逆向：设备端打包 → 拉回本地并解析）。"""
+    preview_screenshot_clicked = Signal()
+    """截图预览（单台：读存档，无存档则协议抓一张）。"""
+    protocol_program_clicked = Signal()
+    """协议发送节目（PlayTask JSON + Socket 素材上传，仅 Android 协议可用）。"""
     
     def __init__(self, parent=None):
         super().__init__(parent)
         self.dev_type = default_dev_type
+        self._monitoring = False
+        self._protocol_send_eligible = False
         self.init_ui()
         
     def init_ui(self):
@@ -177,9 +185,32 @@ class ControlPanel(QWidget):
         
         self.query_screenshot_button = QPushButton("截图")
         self.query_screenshot_button.clicked.connect(lambda: self.query_selected_clicked.emit("screenshot"))
+
+        # 截图预览：读该设备最新存档，没有就协议抓一张（单图窗口，可窗口内重截）
+        self.preview_screenshot_button = QPushButton("预览截图")
+        self.preview_screenshot_button.setToolTip(
+            "预览选中设备的截图：有存档直接显示，无存档自动协议截图一张\n"
+            "一次只预览 1 台设备")
+        self.preview_screenshot_button.clicked.connect(self.preview_screenshot_clicked.emit)
         
         self.query_upgrade_program_button = QPushButton("发送节目")
         self.query_upgrade_program_button.clicked.connect(lambda: self.query_selected_clicked.emit("upgrade_program"))
+
+        # 协议发送节目：PlayTask JSON + Socket 素材上传（仅 Android 且协议通道可用时启用）
+        self.protocol_program_button = QPushButton("协议发送节目")
+        self._protocol_send_tooltip = (
+            "通过 MagicPlayer 协议 PlayTask 下发节目包（结构 + 素材 md5 校验）\n"
+            "仅在选中 Android 设备且协议通道可用时启用；Linux 机型置灰")
+        self.protocol_program_button.setToolTip(self._protocol_send_tooltip)
+        self.protocol_program_button.setEnabled(False)
+        self.protocol_program_button.clicked.connect(self.protocol_program_clicked.emit)
+
+        # 节目导出：发送节目的逆向（机组当前节目打包拉回本地，可再用于发送）
+        self.export_program_button = QPushButton("导出节目")
+        self.export_program_button.setToolTip(
+            "把选中设备上的当前节目打包为 project.tar.gz 拉回本地并解析\n"
+            "落盘：<导出目录>/<设备ID>/project.tar.gz")
+        self.export_program_button.clicked.connect(self.export_program_clicked.emit)
         
         self.query_count_init_button = QPushButton("开关机初始化")
         self.query_count_init_button.clicked.connect(lambda: self.query_selected_clicked.emit("count_init"))
@@ -200,7 +231,10 @@ class ControlPanel(QWidget):
         
         second_row_layout.addWidget(self.query_set_time_button)
         second_row_layout.addWidget(self.query_screenshot_button)
+        second_row_layout.addWidget(self.preview_screenshot_button)
         second_row_layout.addWidget(self.query_upgrade_program_button)
+        second_row_layout.addWidget(self.protocol_program_button)
+        second_row_layout.addWidget(self.export_program_button)
         second_row_layout.addWidget(self.query_count_init_button)
         second_row_layout.addWidget(self.query_output_log_button)
         second_row_layout.addWidget(self.query_clean_switch_button)
@@ -236,6 +270,16 @@ class ControlPanel(QWidget):
     def set_task_running(self, running):
         """任务是否在进行中（决定「中断任务」按钮可用性）。"""
         self.stop_task_button.setEnabled(bool(running))
+
+    def set_protocol_send_enabled(self, enabled, reason=""):
+        """设置「协议发送节目」是否可用；``reason`` 写入 tooltip 说明原因。"""
+        self._protocol_send_eligible = bool(enabled)
+        self.protocol_program_button.setEnabled(
+            self._protocol_send_eligible and not self._monitoring)
+        tooltip = self._protocol_send_tooltip
+        if reason:
+            tooltip += f"\n{reason}"
+        self.protocol_program_button.setToolTip(tooltip)
 
     def set_resume_available(self, available, count=0):
         """是否有可续跑的上一个任务（按钮文案带剩余台数）。"""
@@ -291,6 +335,7 @@ class ControlPanel(QWidget):
         
     def set_monitor_status(self, is_monitoring):
         """设置监控状态"""
+        self._monitoring = bool(is_monitoring)
         self.start_monitor_button.setEnabled(not is_monitoring)
         self.stop_monitor_button.setEnabled(is_monitoring)
         
@@ -318,7 +363,11 @@ class ControlPanel(QWidget):
         self.query_sum_switch_button.setEnabled(not is_monitoring)
         self.query_set_time_button.setEnabled(not is_monitoring)
         self.query_screenshot_button.setEnabled(not is_monitoring)
+        self.preview_screenshot_button.setEnabled(not is_monitoring)
         self.query_upgrade_program_button.setEnabled(not is_monitoring)
+        self.protocol_program_button.setEnabled(
+            self._protocol_send_eligible and not is_monitoring)
+        self.export_program_button.setEnabled(not is_monitoring)
         self.query_count_init_button.setEnabled(not is_monitoring)
         self.query_output_log_button.setEnabled(not is_monitoring)
         self.query_clean_switch_button.setEnabled(not is_monitoring)
