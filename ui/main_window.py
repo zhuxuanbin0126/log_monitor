@@ -1,8 +1,9 @@
 import time
+from PySide6.QtCore import QTimer
 from PySide6.QtWidgets import (QApplication, QMessageBox, QDialog, QWidget,
                               QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
                               QPushButton, QGroupBox, QGridLayout, QFileDialog,
-                              QScrollArea)
+                              QScrollArea, QMenuBar)
 from datetime import datetime
 import os
 import re
@@ -21,16 +22,24 @@ from .serial_query_manager import SerialQueryManager
 from .workers.adb_enable_worker import EnableAdbWorker
 from .workers.background_discovery_worker import BackgroundDiscovery
 from .workers.clear_history_worker import ClearHistoryWorker
+from .workers.program_export_worker import ProgramExportWorker
+from .workers.protocol_program_worker import ProtocolProbeWorker, ProtocolProgramWorker
+from .workers.update_check_worker import UpdateCheckWorker
 
 from service.tool_service import ToolService
+from service.device_utils import is_android_device
 from service.file_service import FileService
 from service.logging_service import get_logger
+from service.protocol import get_protocol_query_service
 from service.task_control import GLOBAL_TASK
 from config import (
     get_base_dir, supported_dev_types, tool_path, program_path,
-    BACKGROUND_DISCOVERY_ENABLED,
+    BACKGROUND_DISCOVERY_ENABLED, PROGRAM_EXPORT_DIR, DEFAULT_SCREENSHOT_PATH,
 )
-from .dialogs import ClearHistoryDialog, CountInitConfirmDialog, UpgradeConfirmDialog
+from .dialogs import (
+    ClearHistoryDialog, CountInitConfirmDialog, ProgramParseDialog,
+    ScreenshotPreviewDialog, UpgradeConfirmDialog,
+)
 
 logger = get_logger(__name__)
 
@@ -55,6 +64,15 @@ class MainWindow(BaseWindow):
         self.enable_adb_worker = None
         self.background_discovery = BackgroundDiscovery(self)
         self.clear_history_worker = None
+        self.program_export_worker = None
+        self.protocol_program_worker = None
+        self._protocol_probe_workers = set()
+        self._protocol_probe_token = 0
+        self._protocol_send_total = 0
+        self._protocol_send_done = 0
+        self._protocol_send_ok = 0
+        self._protocol_send_running = False
+        self._update_worker = None
         
         # 启动时最大化窗口
         self.showMaximized()
@@ -86,6 +104,9 @@ class MainWindow(BaseWindow):
         # 上次未完成的任务（含程序被关闭/意外退出）：启动即点亮「继续未完成」
         self._restore_pending_task()
 
+        # 启动后按配置延迟检查在线更新（失败静默降级，不阻塞启动）
+        QTimer.singleShot(3000, self._start_startup_update_check)
+
         # self.refresh_device_list()
 
     def init_components(self):
@@ -99,6 +120,13 @@ class MainWindow(BaseWindow):
         # 创建结果显示视图
         self.result_display_view = ResultDisplayView()
         
+        # 添加「帮助 → 检查更新」菜单（在线/增量更新入口）
+        menu_bar = QMenuBar(self)
+        self.setMenuBar(menu_bar)
+        help_menu = menu_bar.addMenu("帮助")
+        update_action = help_menu.addAction("检查更新...")
+        update_action.triggered.connect(self.check_for_updates)
+
         # 添加控制面板到主布局
         self.main_layout.addWidget(self.control_panel)
         
@@ -120,6 +148,9 @@ class MainWindow(BaseWindow):
         self.control_panel.stop_monitor_button.clicked.connect(self.stop_monitor)
         # 添加查询信号连接
         self.control_panel.query_selected_clicked.connect(self.query_selected)
+        self.control_panel.export_program_clicked.connect(self.export_program)
+        self.control_panel.preview_screenshot_clicked.connect(self.preview_screenshot)
+        self.control_panel.protocol_program_clicked.connect(self.protocol_send_program)
         
         # 设备列表信号连接
         self.device_list_view.device_selected.connect(self.on_device_selected)
@@ -690,7 +721,9 @@ class MainWindow(BaseWindow):
         
         if query_type == "upgrade_program":
             selected_devices_info = self.device_list_view.get_selected_devices_info()
-            dialog = UpgradeConfirmDialog(selected_devices_info, program_path, parent=self)
+            # 第三个参数是「节目导出」根目录：对话框优先取其中已导出的节目包
+            dialog = UpgradeConfirmDialog(
+                selected_devices_info, program_path, PROGRAM_EXPORT_DIR, parent=self)
             if dialog.exec() != QDialog.DialogCode.Accepted:
                 self.log("发送节目操作已取消")
                 return
@@ -838,6 +871,8 @@ class MainWindow(BaseWindow):
         return bool(
             (self.enable_adb_worker and self.enable_adb_worker.isRunning())
             or (self.clear_history_worker and self.clear_history_worker.isRunning())
+            or (self.program_export_worker and self.program_export_worker.isRunning())
+            or (self.protocol_program_worker and self.protocol_program_worker.isRunning())
             or (self.monitor_thread and self.monitor_thread.isRunning()))
 
     def _any_task_running(self):
@@ -891,6 +926,12 @@ class MainWindow(BaseWindow):
         if self.clear_history_worker and self.clear_history_worker.isRunning():
             self.clear_history_worker.stop()
             acted.append("清理历史数据")
+        if self.program_export_worker and self.program_export_worker.isRunning():
+            self.program_export_worker.stop()
+            acted.append("节目导出")
+        if self.protocol_program_worker and self.protocol_program_worker.isRunning():
+            self.protocol_program_worker.stop()
+            acted.append("协议发送节目")
         monitoring = bool(self.monitor_thread and self.monitor_thread.isRunning())
         if monitoring:
             acted.append("监控")
@@ -1006,15 +1047,244 @@ class MainWindow(BaseWindow):
             return time_str
             
     def on_device_selected(self, selected_devices):
-        """设备选择变化时的处理"""
-        # 这里可以添加设备选择变化时的额外处理逻辑
-        pass
+        """设备选择变化时的处理：刷新「协议发送节目」按钮可用性。"""
+        self._refresh_protocol_send_enabled()
         
     def on_clear_log(self):
         """清空日志时的处理"""
         # 这里可以添加清空日志时的额外处理逻辑
         pass
         
+    def export_program(self):
+        """节目导出：把选中设备的当前节目打包拉回本地（发送节目的逆向）。
+
+        落盘 ``<导出目录>/<设备ID>/project.tar.gz``；导出成功的包就地解析，
+        全部完成后再弹解析结果窗口（多台时窗口内可切换）。
+        """
+        if self.program_export_worker and self.program_export_worker.isRunning():
+            self.log("节目导出任务正在进行中，请稍候")
+            return
+
+        selected = self.device_list_view.get_selected_devices_info()
+        if not selected:
+            self.log("请先选择要导出节目的设备")
+            return
+
+        os.makedirs(PROGRAM_EXPORT_DIR, exist_ok=True)
+        folder = QFileDialog.getExistingDirectory(
+            self, "选择节目导出目录（每台设备落在 <目录>/<设备ID>/project.tar.gz）",
+            PROGRAM_EXPORT_DIR)
+        if not folder:
+            self.log("节目导出已取消")
+            return
+
+        devices = [(info['id'], info.get('ip', ''), info.get('password', '')) for info in selected]
+        self.log(f"开始导出 {len(devices)} 台设备的节目 → {folder}（每台设备一个子目录）", stamp=True)
+        self.program_export_worker = ProgramExportWorker(devices, folder, self)
+        self.program_export_worker.progress.connect(self.log)
+        self.program_export_worker.item_done.connect(self.on_program_export_item)
+        self.program_export_worker.finished_all.connect(self.on_program_export_finished)
+        self.program_export_worker.start()
+        self.control_panel.set_task_running(True)
+        self._set_task_status(f"任务：节目导出 0/{len(devices)}")
+
+    def on_program_export_item(self, device_id, success, message):
+        """单台导出结果（成功为本地路径 + 大小，失败为具体阶段原因）。"""
+        self.log(f"{'✅' if success else '❌'} {message}", is_error=not success)
+        if success:
+            self._set_task_status(f"任务：节目导出（{device_id} 完成）")
+
+    def on_program_export_finished(self, packages):
+        """导出结束：有解析结果就开窗口，否则明确告知原因。"""
+        worker, self.program_export_worker = self.program_export_worker, None
+        if worker is not None:
+            worker.deleteLater()
+        self.control_panel.set_task_running(bool(GLOBAL_TASK.is_active or self._other_tasks_running()))
+        parsed = [pkg for pkg in (packages or []) if pkg is not None]
+        if not parsed:
+            self.log("节目导出结束：没有可展示的解析结果（见上方失败原因）", is_warning=True)
+            self._set_task_status("任务：节目导出结束")
+            return
+        self.log(f"节目导出完成，解析成功 {len(parsed)} 个节目包", stamp=True)
+        self._set_task_status(f"任务：节目导出完成（{len(parsed)} 个包已解析）")
+        ProgramParseDialog(parsed, parent=self).exec()
+
+    def preview_screenshot(self):
+        """截图预览（单台）：有存档直接显示，没有存档则协议抓一张。
+
+        只走协议截图，不回落 adb；存档目录同时看「监控截图目录」与「截图任务目录」。
+        """
+        selected = self.device_list_view.get_selected_devices_info()
+        if not selected:
+            self.log("请先选择要预览截图的设备")
+            return
+        if len(selected) > 1:
+            self.log(f"预览截图一次只显示 1 台设备（当前选中 {len(selected)} 台），请只勾选一台",
+                     is_warning=True)
+            return
+
+        device = selected[0]
+        save_dir = self.control_panel.screenshot_path
+        self.log(f"预览截图: {device['id']}（{device.get('ip', '')}）", stamp=True)
+        dialog = ScreenshotPreviewDialog(
+            device['id'], device.get('ip', ''), save_dir,
+            search_dirs=[save_dir, DEFAULT_SCREENSHOT_PATH], parent=self)
+        dialog.exec()
+
+    # ---------------------------------------------------------------- 协议发送节目
+
+    def _refresh_protocol_send_enabled(self):
+        """按选中设备刷新「协议发送节目」按钮：仅 Android 且协议通道可用时启用。"""
+        if self._protocol_send_running or (
+                self.protocol_program_worker is not None
+                and self.protocol_program_worker.isRunning()):
+            self.control_panel.set_protocol_send_enabled(False, "协议发送任务进行中…")
+            return
+        selected = self.device_list_view.get_selected_devices_info()
+        if not selected:
+            self.control_panel.set_protocol_send_enabled(False, "请先勾选 Android 设备")
+            return
+        non_android = [info.get('id', '') for info in selected
+                       if not is_android_device(info.get('id', ''))]
+        if non_android:
+            self.control_panel.set_protocol_send_enabled(
+                False, "仅 Android 设备支持协议发送节目（Linux 机型置灰）: " + ", ".join(non_android))
+            return
+        missing_ip = [info.get('id', '') for info in selected if not info.get('ip')]
+        if missing_ip:
+            self.control_panel.set_protocol_send_enabled(
+                False, "设备 IP 未就绪: " + ", ".join(missing_ip))
+            return
+        service = get_protocol_query_service()
+        cached = {info['id']: service.cached_supported(info.get('ip', '')) for info in selected}
+        if all(value is True for value in cached.values()):
+            self.control_panel.set_protocol_send_enabled(True)
+            return
+        unavailable = [info['id'] for info in selected if cached.get(info['id']) is False]
+        if unavailable:
+            self.control_panel.set_protocol_send_enabled(
+                False, "协议通道不可用: " + ", ".join(unavailable))
+            return
+        # 缓存未命中：后台探测，不阻塞 GUI（探测完成后回调刷新按钮）
+        self.control_panel.set_protocol_send_enabled(False, "正在检测协议通道 ...")
+        self._probe_protocol_devices(selected)
+
+    def _probe_protocol_devices(self, selected):
+        """后台探测选中设备的协议支持面（带 token 防过期结果覆盖新选择）。"""
+        self._protocol_probe_token += 1
+        token = self._protocol_probe_token
+        devices = [(info.get('id', ''), info.get('ip', '')) for info in selected]
+        worker = ProtocolProbeWorker(token, devices, self)
+        worker.done.connect(self._on_protocol_probe_done)
+        worker.finished.connect(lambda w=worker: self._release_protocol_probe(w))
+        self._protocol_probe_workers.add(worker)
+        worker.start()
+
+    def _on_protocol_probe_done(self, token, results):
+        """后台探测完成：按当前选择套用结果直接启用/置灰（不再重复探测）。"""
+        if token != self._protocol_probe_token:
+            return
+        if self._protocol_send_running or (
+                self.protocol_program_worker is not None
+                and self.protocol_program_worker.isRunning()):
+            self.control_panel.set_protocol_send_enabled(False, "协议发送任务进行中…")
+            return
+        selected = self.device_list_view.get_selected_devices_info()
+        if not selected:
+            self.control_panel.set_protocol_send_enabled(False, "请先勾选 Android 设备")
+            return
+        if any(not is_android_device(info.get('id', '')) for info in selected):
+            self.control_panel.set_protocol_send_enabled(
+                False, "仅 Android 设备支持协议发送节目（Linux 机型置灰）")
+            return
+        results = results if isinstance(results, dict) else {}
+        service = get_protocol_query_service()
+        bad = []
+        for info in selected:
+            device_id = info.get('id', '')
+            value = results.get(device_id)
+            if value is None:
+                value = service.cached_supported(info.get('ip', ''))
+            if value is not True:
+                bad.append(device_id)
+        if bad:
+            self.control_panel.set_protocol_send_enabled(
+                False, "协议通道不可用: " + ", ".join(bad))
+        else:
+            self.control_panel.set_protocol_send_enabled(True)
+
+    def _release_protocol_probe(self, worker):
+        self._protocol_probe_workers.discard(worker)
+        worker.deleteLater()
+
+    def protocol_send_program(self):
+        """协议发送节目：PlayTask JSON + Socket 素材上传（不执行 am start -S）。"""
+        if self._protocol_send_running or (
+                self.protocol_program_worker and self.protocol_program_worker.isRunning()):
+            self.log("协议发送节目任务正在进行中，请稍候")
+            return
+        selected = self.device_list_view.get_selected_devices_info()
+        if not selected:
+            self.log("请先勾选要协议发送节目的 Android 设备", is_error=True)
+            return
+        non_android = [info.get('id', '') for info in selected
+                       if not is_android_device(info.get('id', ''))]
+        if non_android:
+            self.log("协议发送节目仅支持 Android 设备（Linux 机型不支持协议）: "
+                     + ", ".join(non_android), is_error=True)
+            return
+
+        dialog = UpgradeConfirmDialog(selected, program_path, PROGRAM_EXPORT_DIR, parent=self,
+                                      allow_boo=True)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            self.log("协议发送节目操作已取消")
+            return
+        file_paths = dialog.get_file_paths()
+        devices = []
+        for info in selected:
+            device_id = info['id']
+            dev_type = device_id.split('-')[0] if '-' in device_id else device_id
+            devices.append((device_id, info.get('ip', ''), info.get('password', ''),
+                            file_paths.get(dev_type, '')))
+        self.log(f"开始协议发送节目：{len(devices)} 台（PlayTask 协议 + Socket 素材上传，"
+                 "不执行 am start -S）", stamp=True)
+        self._protocol_send_total = len(devices)
+        self._protocol_send_done = 0
+        self._protocol_send_ok = 0
+        self._protocol_send_running = True
+        self.protocol_program_worker = ProtocolProgramWorker(devices, self)
+        self.protocol_program_worker.progress.connect(self.log)
+        self.protocol_program_worker.item_done.connect(self.on_protocol_program_item)
+        self.protocol_program_worker.finished_all.connect(self.on_protocol_program_finished)
+        self.protocol_program_worker.start()
+        self._refresh_protocol_send_enabled()
+        self.control_panel.set_task_running(True)
+        self._set_task_status(f"任务：协议发送节目 0/{len(devices)}")
+
+    def on_protocol_program_item(self, device_id, success, message):
+        """单台协议发送结果。"""
+        self._protocol_send_done += 1
+        if success:
+            self._protocol_send_ok += 1
+        self.log(f"{'✅' if success else '❌'} {message}", is_error=not success)
+        self._set_task_status(
+            f"任务：协议发送节目 {self._protocol_send_done}/{self._protocol_send_total}")
+
+    def on_protocol_program_finished(self, ok_count, total):
+        """协议发送任务结束：恢复按钮并汇总。"""
+        self._protocol_send_running = False
+        worker, self.protocol_program_worker = self.protocol_program_worker, None
+        interrupted = bool(worker is not None and worker.was_stopped)
+        if worker is not None:
+            worker.deleteLater()
+        suffix = "（已中断，未轮到的设备未发送）" if interrupted else ""
+        self.log(f"协议发送节目完成：成功 {ok_count}/{total}{suffix}", stamp=True)
+        self._set_task_status(
+            f"任务：协议发送节目完成（成功 {ok_count}/{total}）{suffix}",
+            is_warning=bool(interrupted or ok_count < total))
+        self.control_panel.set_task_running(bool(GLOBAL_TASK.is_active or self._other_tasks_running()))
+        self._refresh_protocol_send_enabled()
+
     def clear_history_data(self):
         """清理历史数据（控制类操作）：选范围 → 预览确切路径与文件数 → 后台执行并逐项回报。"""
         if self.clear_history_worker and self.clear_history_worker.isRunning():
@@ -1112,11 +1382,24 @@ class MainWindow(BaseWindow):
             self.enable_adb_worker.wait()
         if self.clear_history_worker and self.clear_history_worker.isRunning():
             self.clear_history_worker.wait(5000)
+        if self.program_export_worker and self.program_export_worker.isRunning():
+            self.program_export_worker.stop()
+            self.program_export_worker.wait(5000)
+        if self.protocol_program_worker and self.protocol_program_worker.isRunning():
+            self.protocol_program_worker.stop()
+            self.protocol_program_worker.wait(5000)
+        for worker in list(self._protocol_probe_workers):
+            try:
+                worker.wait(3000)
+            except Exception:  # pylint: disable=broad-except
+                pass
         try:
             from service import ssh_service
             ssh_service.close_all()
         except Exception:  # pylint: disable=broad-except
             pass
+        if self._update_worker and self._update_worker.isRunning():
+            self._update_worker.wait(3000)
         event.accept()
     
     def refresh_device_list(self):
@@ -1262,8 +1545,11 @@ class MainWindow(BaseWindow):
         for existing in self.devices:
             if existing.get('id') == device_info['id']:
                 existing.update(device_info)
-                return
-        self.devices.append(dict(device_info))
+                break
+        else:
+            self.devices.append(dict(device_info))
+        if device_info.get('id') in self.device_list_view.get_selected_devices():
+            self._refresh_protocol_send_enabled()
 
     def on_devices_ready(self, devices):
         """设备信息收集完成：更新表格与状态栏。"""
@@ -1274,6 +1560,7 @@ class MainWindow(BaseWindow):
         # 以最新设备集合为基线，避免后台心跳把全部设备误报为「上线」
         self.background_discovery.seed([(d['id'], d['ip']) for d in devices])
         self._sync_background_discovery()
+        self._refresh_protocol_send_enabled()
 
     def _sync_background_discovery(self):
         """按「监控是否运行」决定后台心跳的启停（监控运行时不跑）。"""
@@ -1323,3 +1610,51 @@ class MainWindow(BaseWindow):
     def on_refresh_finished(self):
         """设备查找线程结束：恢复刷新按钮。"""
         self.control_panel.refresh_button.setEnabled(True)
+
+    def _start_startup_update_check(self):
+        """启动后按配置延迟检查在线更新（失败静默，仅更新状态栏）。"""
+        try:
+            from pathlib import Path
+            from business.update.settings import load_settings
+            from config import PROJECT_ROOT
+            delay = load_settings(Path(PROJECT_ROOT)).auto_check_delay_seconds
+        except Exception:  # pylint: disable=broad-except
+            delay = 10.0
+        QTimer.singleShot(max(0, int(delay * 1000)), self._run_startup_update_check)
+
+    def _run_startup_update_check(self):
+        self._update_worker = UpdateCheckWorker(mode="startup", parent=self)
+        self._update_worker.result_ready.connect(self._on_startup_update_result)
+        self._update_worker.failed.connect(lambda _msg: None)
+        self._update_worker.start()
+
+    def _on_startup_update_result(self, outcome):
+        if getattr(outcome, "available", False) and not getattr(outcome, "skipped", False):
+            self.log(outcome.message, stamp=True)
+            self.update_status_bar(outcome.message)
+
+    def check_for_updates(self):
+        """菜单「帮助 → 检查更新」：后台检查并下载增量文件，重启生效。"""
+        self.update_status_bar("正在检查更新...")
+        self._update_worker = UpdateCheckWorker(mode="manual", parent=self)
+        self._update_worker.result_ready.connect(self._on_manual_update_result)
+        self._update_worker.failed.connect(self._on_manual_update_failed)
+        self._update_worker.start()
+
+    def _on_manual_update_failed(self, message):
+        self.update_status_bar("检查更新失败")
+        QMessageBox.warning(self, "检查更新", f"检查更新失败：{message}")
+
+    def _on_manual_update_result(self, result):
+        check = result.check
+        if not check.available:
+            self.update_status_bar(f"当前版本 {check.current} 已是最新")
+            QMessageBox.information(self, "检查更新", f"当前版本 {check.current} 已是最新。")
+            return
+        self.log(f"在线更新：{check.current} -> {check.latest}，下载 {len(result.downloaded)} 个文件", stamp=True)
+        self.update_status_bar(f"新版本 {check.latest} 已下载，重启生效")
+        QMessageBox.information(
+            self, "检查更新",
+            f"发现新版本 {check.latest}（当前 {check.current}），已下载 {len(result.downloaded)} 个变化文件。\n"
+            "重启软件即完成更新。",
+        )

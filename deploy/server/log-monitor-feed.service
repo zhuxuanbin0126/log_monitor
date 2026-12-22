@@ -1,0 +1,21 @@
+# 可选升级：把 feed_server 交给 root 级 systemd（需要用户在终端执行 sudo tee + systemctl）。
+# 装了这个并启用后，请把 xuanbin crontab 里的 feed_watchdog.sh 行删除，避免两套保活抢 8082。
+[Unit]
+Description=log_monitor read-only release feed (8082)
+After=network.target
+
+[Service]
+Type=simple
+User=xuanbin
+Group=testwork
+WorkingDirectory=/data/dept/testwork/log_monitor
+ExecStart=/usr/bin/python3 /data/dept/testwork/log_monitor/bin/feed_server.py --root /data/dept/testwork/log_monitor --port 8082 --bind 0.0.0.0
+Restart=always
+RestartSec=3
+StandardOutput=append:/data/dept/testwork/log_monitor/logs/feed.log
+StandardError=append:/data/dept/testwork/log_monitor/logs/feed.log
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

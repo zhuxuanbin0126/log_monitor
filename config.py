@@ -6,7 +6,7 @@
 import os
 import sys
 
-VERSION = '1.0.7.0'
+VERSION = '1.0.7.1'
 
 # ============================================================
 # 路径计算
@@ -53,6 +53,9 @@ DATA_DIR = os.path.join(OUTPUT_DIR, "data")
 SCREENSHOT_DIR = os.path.join(OUTPUT_DIR, "screenshot")
 SWITCH_LOG_DIR = os.path.join(OUTPUT_DIR, "switch_log")
 EXCEL_DIR = os.path.join(OUTPUT_DIR, "excel")
+PROGRAM_EXPORT_DIR = os.path.join(OUTPUT_DIR, "program_export")
+"""节目导出根目录：每台设备落 ``<PROGRAM_EXPORT_DIR>/<设备ID>/project.tar.gz``；
+「发送节目」优先从这里取已导出的节目包（见 business.program_package）。"""
 TASK_CHECKPOINT_FILE = os.path.join(OUTPUT_DIR, "task_checkpoint.json")
 """未完成任务检查点：任务被中断/程序关闭后，下次启动据此继续未完成的设备"""
 
@@ -267,6 +270,15 @@ PROTOCOL_EXEC_START = "su"
 
 PROTOCOL_FILE_RECV_TIMEOUT = 60.0
 """协议「文件通道」接收总超时（秒）：设备侧截图/打包耗时较长（实测截图 4~5s 才回）"""
+
+PROTOCOL_PLAYTASK_HELLO_TIMEOUT = 3.0
+"""PlayTask 会话握手响应超时（秒）：设备回 0x2102 并给出协商版本"""
+
+PROTOCOL_PLAYTASK_TIMEOUT = 30.0
+"""PlayTask 会话控制帧等待超时（秒）：受理/文件头/文件完成/会话结束"""
+
+PROTOCOL_PLAYTASK_FINAL_TIMEOUT = 60.0
+"""PlayTask 最终业务结果等待超时（秒）：设备落盘/校验节目需要时间"""
 
 PROTOCOL_UPTIME_IN_MS = True
 """``DeviceInfo.uptime`` 单位开关：True = 毫秒（真机实测），False = 秒。

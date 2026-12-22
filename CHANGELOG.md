@@ -2,6 +2,23 @@
 
 本项目采用四段版本号：`主.次.修订.构建`，与 `config.VERSION`、`version_info.txt`、Git tag 保持一致。
 
+## v1.0.7.1 (2026-12-22)
+
+### 新增
+
+- 客户端在线/增量更新器（`business/update/`）：读取 `feed/manifest.json` 与 `feed/changes_<version>.json`，仅下载变化文件，支持 Range 断点续传、重试、sha256 校验、磁盘预检、journal 应用/失败回滚、异常中断恢复、可选 Ed25519 验签与 `X-Feed-Token`；启动后台检查与「帮助 → 检查更新...」入口。
+- Inno Setup 薄外壳安装版（`installer/log_monitor.iss`、`installer/build_installer.py`）：用户级安装到 `%LOCALAPPDATA%\Programs\log_monitor`，保证程序目录可写以支持增量更新；卸载时按路径归属停止本安装目录进程，并询问是否保留运行数据。
+- 服务端发布脚本与 nginx 下载直链：`deploy/publish_to_server.py` 发布版本并生成实现增量所需的 `changes`/`patches`；nginx 8082 提供 `feed/`、`releases/`、`patches/`、`installers/` 只读下载。
+
+### 修复
+
+- 更新应用时使用 journal + 备份确保中途失败可回滚，避免半包替换导致程序不可启动。
+
+### 已知限制
+
+- 运行中 `log_monitor.exe` 的替换在下次启动最早处完成，因此更新需重启软件生效；不支持热替换。
+- 默认未启用 manifest 签名与 token（内网使用），可在 `.update_state/update-settings.json` 配置公钥/token 后启用。
+
 ## v1.0.7.0 (2026-11-13)
 
 ### 变更

@@ -311,7 +311,12 @@ pyinstaller log_monitor.spec
 
 ## 📝 更新日志
 
-### v1.0.7.0 (当前版本)
+### v1.0.7.1 (当前版本)
+- ✅ 新增客户端在线/增量更新器（`business/update/`）：启动检查并下载变化文件、Range 断点续传、sha256 校验、journal 回滚，重启软件生效；菜单「帮助 → 检查更新...」可手动检查
+- ✅ 新增 Inno Setup 薄外壳安装版（`installer/`）：`%LOCALAPPDATA%\Programs\log_monitor` 用户级安装，含开始菜单/桌面快捷方式与卸载项，卸载按选择保留或删除运行数据
+- ✅ 服务端 feed 与 nginx 下载链接：`http://192.168.1.23:8082/feed/manifest.json`、安装版与 zip 直链
+
+### v1.0.7.0
 - ✅ 界面框架 PyQt5 5.15 → **PySide6 6.8（Qt 6）** 迁移，界面与 QSS 保持原样；运行环境统一为 Python 3.11.9 + PySide6 6.8.3
 - ✅ adb 调用固定走随包 `tools/bin/adb.exe`（源码/打包两种形态自动识别），不再被系统 PATH 中其它 adb 抢占；路径含空格自动加引号，子进程隐藏控制台
 - ✅ 启动时把 `tools/bin` 注入**当前进程** PATH（不写注册表、不广播环境变更、已有则零动作，仅记一行 app.log）

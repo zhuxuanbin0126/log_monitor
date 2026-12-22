@@ -80,6 +80,18 @@ def log_environment() -> None:
 def main():
     """主函数，启动应用程序"""
     install_excepthooks()
+
+    # 启动最早处应用上一轮已下载校验的程序更新；失败只记日志，绝不阻断启动。
+    try:
+        from pathlib import Path
+        from business.update import apply_pending_update
+        from config import PROJECT_ROOT, VERSION
+        applied = apply_pending_update(Path(PROJECT_ROOT), VERSION)
+        if applied:
+            print(f"[update] 已应用待安装更新 {VERSION} -> {applied}，本次启动为新版")
+    except Exception:  # pylint: disable=broad-except
+        pass
+
     log_environment()
 
     # 兼容补充：把 tools/bin 注入**当前进程** PATH（守护线程，静默，不改注册表）
