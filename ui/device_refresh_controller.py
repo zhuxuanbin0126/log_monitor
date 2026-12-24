@@ -9,11 +9,10 @@
 才算整体完成，避免扫描途中的瞬时空闲被误判为收尾。
 """
 
-import re
-
 from PySide6.QtCore import QObject, Signal
 
-from config import USE_UDP_DISCOVERY, supported_dev_types
+from config import USE_UDP_DISCOVERY
+from service.device_utils import device_filter_reason, is_supported_device
 from service.logging_service import get_logger
 from service.tool_service import TOOLS_DIR
 from .reflash_device_threadpool import GetDeviceInfoManager, GetDeviceListThread
@@ -48,6 +47,9 @@ class DeviceRefreshController(QObject):
         self._submit_done = False
         self._incremental = False
         self._stopped = False
+        self._found_count = 0
+        self._rejected_count = 0
+        self._last_stats = {}
         self._logger = get_logger(__name__)
 
     # ---------------------------------------------------------------- 全量刷新
@@ -67,6 +69,9 @@ class DeviceRefreshController(QObject):
         self._submitted = set()
         self._submit_done = False
         self._incremental = False
+        self._found_count = 0
+        self._rejected_count = 0
+        self._last_stats = {}
 
         # 信息补全线程池**先建好**：这样扫描过程中「发现一台就能立刻提交一台」
         self._start_manager()
@@ -89,7 +94,16 @@ class DeviceRefreshController(QObject):
         if self.is_busy():
             self._logger.info("已有找卡/补全任务在跑，跳过本次增量补全")
             return
-        pairs = [(device_id, ip) for device_id, ip in pairs if self._accepts_device(device_id)]
+        accepted = []
+        for device_id, ip in pairs:
+            if self._accepts_device(device_id):
+                accepted.append((device_id, ip))
+            else:
+                self._logger.info("忽略设备 %s（%s），跳过增量补全",
+                                  device_id, device_filter_reason(device_id, self._dev_type))
+        self._found_count = len(pairs)
+        self._rejected_count = len(pairs) - len(accepted)
+        pairs = accepted
         if not pairs:
             return
 
@@ -98,6 +112,7 @@ class DeviceRefreshController(QObject):
         self._submitted = set()
         self._submit_done = True          # 无扫描阶段，只有补全
         self._incremental = True
+        self._last_stats = {}
         self._start_manager()
         self.progress.emit(f"增量补全 {len(pairs)} 台新设备的信息...")
         for device_id, ip in pairs:
@@ -128,6 +143,14 @@ class DeviceRefreshController(QObject):
         thread_running = self._thread is not None and self._thread.isRunning()
         return bool(thread_running or self._manager is not None)
 
+    def last_stats(self) -> dict:
+        """最近一次刷新的统计快照：``found/queued/table/filtered/dev_type``。
+
+        ``found`` 为 UDP 原始发现数，``queued`` 为提交信息补全的入队数，
+        ``table`` 为最终上表数，供现场核对三者差异（日志行同口径）。
+        """
+        return dict(self._last_stats)
+
     # ---------------------------------------------------------------- 内部
 
     def _start_manager(self) -> None:
@@ -155,11 +178,8 @@ class DeviceRefreshController(QObject):
                 pass
 
     def _accepts_device(self, device_id: str) -> bool:
-        """与找卡层同口径过滤：型号受支持且匹配当前设备类型。"""
-        head = device_id.split('-')[0]
-        if head not in supported_dev_types and device_id not in supported_dev_types:
-            return False
-        return bool(re.match(f"^({self._dev_type.replace('-', '|')})", device_id))
+        """与找卡层同口径过滤（统一走 :func:`service.device_utils.is_supported_device`）。"""
+        return is_supported_device(device_id, self._dev_type)
 
     def _submit_line(self, line: str) -> None:
         """提交单台设备的信息补全（按设备ID去重，避免与扫描结果重复提交）。"""
@@ -174,13 +194,21 @@ class DeviceRefreshController(QObject):
 
     def _on_device_found(self, device_id: str, ip: str) -> None:
         """扫描中发现一台设备：**立即提交信息补全**，并转发给 UI 做占位行。"""
+        self._found_count += 1
         self.device_found.emit(device_id, ip)
         if self._accepts_device(device_id):
             self._submit_line(f"{device_id} {ip}")
+        else:
+            self._rejected_count += 1
+            self._logger.info("忽略设备 %s（%s），不加入补全队列",
+                              device_id, device_filter_reason(device_id, self._dev_type))
 
     def _on_raw_list(self, raw_lines) -> None:
         """扫描结束：补齐遗漏项并声明「提交完毕」。"""
         raw_lines = raw_lines or []
+        if not self._found_count:
+            # 旧 DeviceId.exe 通道没有 device_found 回调，用原始清单数量兜底
+            self._found_count = len(raw_lines)
         self.progress.emit(f"扫描结束，正在补齐 {len(raw_lines)} 台设备的信息...")
         for line in raw_lines:
             self._submit_line(line)
@@ -210,10 +238,23 @@ class DeviceRefreshController(QObject):
         if self._stopped or not self._submit_done or self._manager is None:
             return
         self._stop_manager()
+        devices = list(self._devices)
+        self._last_stats = {
+            'found': self._found_count,
+            'queued': len(self._submitted),
+            'table': len(devices),
+            'filtered': self._rejected_count,
+            'dev_type': self._dev_type,
+        }
+        self._logger.info(
+            "找卡统计：发现=%s 入队=%s 入表=%s 过滤=%s（设备类型=%s）",
+            self._last_stats['found'], self._last_stats['queued'],
+            self._last_stats['table'], self._last_stats['filtered'],
+            self._dev_type)
         if self._incremental:
             self._incremental = False
             return
-        self.devices_ready.emit(list(self._devices))
+        self.devices_ready.emit(devices)
 
     def _on_error(self, error_msg) -> None:
         self._logger.error("设备查找失败: %s", error_msg)

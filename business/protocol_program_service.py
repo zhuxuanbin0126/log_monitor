@@ -413,9 +413,11 @@ class ProtocolProgramService:
     def send_program(device_id: str, ip: str, password: str, package_path: str,
                      progress: Optional[ProgressCb] = None,
                      cancel_event=None) -> OperationResult:
-        """向一台 Android 设备协议下发节目（压缩包或 .boo）；失败返回带阶段的错误文本。"""
-        del password  # 协议通道不需要密码（保留签名与旧发送链路一致）
+        """按设备类型自动选择协议链路下发节目（Android PlayTask / Linux SDK1）。
 
+        Linux 主线仍为 SDK1 协议；协议通道不可用时由 :func:`send_linux_program` 用
+        ``password`` 按工厂 importProject 流程回落 SSH 导入（结果文案显式标注）。
+        """
         def emit(text: str) -> None:
             if progress is not None:
                 try:
@@ -425,9 +427,16 @@ class ProtocolProgramService:
 
         kind_label = "boo 节目文件" if is_boo_file(package_path) else "压缩包节目包"
         try:
+            from service.ssh_service import is_linux_device
+            if is_linux_device(device_id):
+                from business.linux_program_service import send_linux_program
+                return send_linux_program(
+                    device_id, ip, package_path,
+                    progress=progress, cancel_event=cancel_event, password=password)
             if not is_android_device(device_id):
                 raise ProtocolProgramError(
-                    "检查协议通道", "协议发送仅支持 Android 设备（Linux 机型不支持 MagicPlayer 协议）")
+                    "检查协议通道",
+                    f"协议发送仅支持 Android（MagicPlayer）与 Linux 常规系列（SDK1）设备: {device_id}")
             if not is_protocol_supported(ip):
                 raise ProtocolProgramError(
                     "检查协议通道", f"设备 {ip} 协议通道不可用（Get 探测失败或设备不支持协议）")

@@ -21,7 +21,7 @@ def test_build_time_message_fields():
     body = message["ask"]["Time"]
     assert body["dateTime"] == "2026-10-19 14:12:38"
     assert body["ntp"] == {"ntpHost": ["ntp.huidu.cn"]}
-    assert body["sync"] == "auto"
+    assert body["sync"] == "none"
     assert body["syncInterDevice"] == 0
     assert body["timeZone"] == BEIJING_TIME_ZONE
 
@@ -96,6 +96,7 @@ def test_set_time_sends_utc_and_reports_success():
     assert ok is True
     assert "13:54:47" in message
     assert device.request["ask"]["Time"]["dateTime"] == "2026-10-19 13:54:47"
+    assert device.request["ask"]["Time"]["sync"] == "none"
     assert device.request["ask"]["Time"]["timeZone"]["timeZoneId"] == "Asia/Shanghai"
 
 

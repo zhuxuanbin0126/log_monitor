@@ -56,6 +56,10 @@ _DEVICE_ID_CHARS = frozenset(
 )
 # 设备 ID 最短长度（低于此长度视为误报）
 _MIN_DEVICE_ID_LENGTH = 8
+# 探测 socket 接收缓冲（65 台同时应答时防止内核丢包）
+PROBE_SOCKET_RCVBUF = 1 << 20
+# 每轮 select 后单 socket 最多排空包数（防止极端洪泛饿死主循环）
+MAX_DRAIN_PACKETS = 256
 
 
 def _primary_ipv4_address() -> Optional[str]:
@@ -95,6 +99,17 @@ def subnet_broadcast(ip: str) -> str:
     return f"{parts[0]}.{parts[1]}.{parts[2]}.255"
 
 
+def _configure_probe_socket(sock: socket.socket) -> None:
+    """统一探测 socket 选项：复用/广播/加大接收缓冲/非阻塞（排空收包用）。"""
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, PROBE_SOCKET_RCVBUF)
+    except OSError as exc:
+        logger.warning("设置探测 socket 接收缓冲失败，继续使用系统默认值: %s", exc)
+    sock.setblocking(False)
+
+
 def open_probe_sockets() -> List[socket.socket]:
     """为每块网卡建立独立探测 socket 并绑定其源 IP（见 docstring 要点 1）。
 
@@ -104,8 +119,7 @@ def open_probe_sockets() -> List[socket.socket]:
     sockets: List[socket.socket] = []
     for ip in local_ipv4_addresses():
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        _configure_probe_socket(sock)
         try:
             sock.bind((ip, 0))
             sockets.append(sock)
@@ -115,8 +129,7 @@ def open_probe_sockets() -> List[socket.socket]:
     if not sockets:
         # 兜底：拿不到网卡列表时退回单 socket（只能走系统默认网卡，可能漏设备）
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+        _configure_probe_socket(sock)
         sock.bind(("0.0.0.0", 0))
         sockets.append(sock)
         logger.warning("未取到本机网卡 IP，退回默认网卡广播（可能漏发现其他网段设备）")
@@ -181,35 +194,41 @@ def _drain_socket(sock: socket.socket,
                   discovered: Dict[str, Tuple[str, str]],
                   on_device: Optional[Callable[[str, str], None]],
                   verbose: bool = True
-                  ) -> Optional[Tuple[str, str]]:
-    """从单个 socket 读取一包并解析；返回新发现的 ``(device_id, ip)`` 或 None。
+                  ) -> int:
+    """排空 socket 当前已排队的应答并解析；返回本轮新发现的设备数。
+
+    一次 select 可读后必须循环 ``recvfrom`` 直到无数据（非阻塞 EWOULDBLOCK），
+    否则 65 台设备的应答会积压并溢出内核接收缓冲而漏卡。单轮最多取
+    ``MAX_DRAIN_PACKETS`` 包，剩余留到下一轮 select 继续处理。
 
     ``verbose=False`` 时「发现设备」降到 DEBUG 级：后台心跳每轮都会重新发现全部设备，
     INFO 级会把同一批设备刷屏（只在首次扫描时才有 INFO 价值）。
     """
-    try:
-        data, addr = sock.recvfrom(MAX_PACKET_SIZE)
-    except OSError:
-        return None
-
-    device_id = parse_device_id(data)
-    if device_id is None:
-        logger.debug("忽略无法解析的响应: %s:%s 长度 %s", addr[0], addr[1], len(data))
-        return None
-    if device_id in discovered:
-        return None
-
-    discovered[device_id] = (device_id, addr[0])
-    if verbose:
-        logger.info("发现设备: %s -> %s", device_id, addr[0])
-    else:
-        logger.debug("发现设备: %s -> %s", device_id, addr[0])
-    if on_device is not None:
+    new_count = 0
+    for _ in range(MAX_DRAIN_PACKETS):
         try:
-            on_device(device_id, addr[0])
-        except Exception as exc:  # pylint: disable=broad-except
-            logger.warning("设备发现回调异常（不影响扫描）: %s", exc)
-    return discovered[device_id]
+            data, addr = sock.recvfrom(MAX_PACKET_SIZE)
+        except OSError:
+            break
+        device_id = parse_device_id(data)
+        if device_id is None:
+            logger.debug("忽略无法解析的响应: %s:%s 长度 %s", addr[0], addr[1], len(data))
+            continue
+        if device_id in discovered:
+            continue
+
+        discovered[device_id] = (device_id, addr[0])
+        new_count += 1
+        if verbose:
+            logger.info("发现设备: %s -> %s", device_id, addr[0])
+        else:
+            logger.debug("发现设备: %s -> %s", device_id, addr[0])
+        if on_device is not None:
+            try:
+                on_device(device_id, addr[0])
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning("设备发现回调异常（不影响扫描）: %s", exc)
+    return new_count
 
 
 def scan_devices(timeout: float = UDP_SCAN_TIMEOUT, port: int = UDP_DISCOVERY_PORT,
@@ -280,8 +299,7 @@ def scan_devices(timeout: float = UDP_SCAN_TIMEOUT, port: int = UDP_DISCOVERY_PO
             readable, _, _ = select.select(
                 sockets, [], [], min(probe_interval, max(0.05, timeout - elapsed)))
             for sock in readable:
-                found = _drain_socket(sock, discovered, on_device, verbose=verbose)
-                if found is not None:
+                if _drain_socket(sock, discovered, on_device, verbose=verbose) > 0:
                     last_found = time.monotonic()
     finally:
         for sock in sockets:

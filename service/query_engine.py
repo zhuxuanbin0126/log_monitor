@@ -205,11 +205,10 @@ def query_all(monitor_service, device_id: str, ip: str, password: str,
     switch_path = f"{path}/swich_counter.csv"
     network_path = f"{path}/network_counter.csv"
 
-    # Linux 设备（C08L/C16L/D16/D36）**不支持 MagicPlayer 协议**、也无播放器概念：
-    # 因此不走任何协议 exec（含批量/逐项），启动次数恒为「无法获取」，计数走 SSH。
+    # Android 走协议批量 exec；Linux 无 MagicPlayer exec，计数与启动次数走 SSH
+    # （启动次数会由 DeviceMonitorService 按需经协议临时开启 SSH 后执行脚本）。
     is_android = is_android_device(device_id)
-    want_start_count = is_android
-    start_cmd = START_COUNT_CMD if want_start_count else ""
+    start_cmd = START_COUNT_CMD if is_android else ""
     logger.info("[查询全部] %s 阶段二：批量取 启动次数/开关机次数/网络开关机次数"
                 "（系统=%s）", device_id, "Android" if is_android else "Linux")
     phase2 = time.monotonic()
@@ -233,15 +232,12 @@ def query_all(monitor_service, device_id: str, ip: str, password: str,
                 "协议" if outcome.protocol_used else "adb/SSH", counts)
 
     # 播放器启动次数
-    if want_start_count:
-        start_count = counts.get("start_count")
-        if start_count is None:
-            # 该设备不支持启动次数查询，或批量通道没拿到 → 单项降级
-            logger.info("[查询全部] %s 启动次数协议未取到，单项降级 adb/SSH", device_id)
-            start_count = monitor_service.get_start_count(ip, password, device_id)
-        outcome.results["start_count"] = start_count
-    else:
-        outcome.results["start_count"] = "无法获取"
+    start_count = counts.get("start_count")
+    if start_count is None:
+        # 批量通道没拿到（Linux 不走协议 exec）→ 单项取数
+        logger.info("[查询全部] %s 启动次数批量通道未取到，单项取数", device_id)
+        start_count = monitor_service.get_start_count(ip, password, device_id)
+    outcome.results["start_count"] = start_count
 
     # 设备开关机次数 / 网络开关机次数
     switch_time = counts.get("switch_count")

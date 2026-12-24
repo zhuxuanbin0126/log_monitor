@@ -88,9 +88,17 @@ def main():
         from config import PROJECT_ROOT, VERSION
         applied = apply_pending_update(Path(PROJECT_ROOT), VERSION)
         if applied:
+            from service.logging_service import get_logger
+            get_logger('update').info(
+                "[update] 已应用待安装更新 %s -> %s，本次启动为新版", VERSION, applied)
             print(f"[update] 已应用待安装更新 {VERSION} -> {applied}，本次启动为新版")
-    except Exception:  # pylint: disable=broad-except
-        pass
+    except Exception as exc:  # pylint: disable=broad-except
+        try:
+            from service.logging_service import get_logger
+            get_logger('update').warning(
+                "[update] 应用待安装更新失败（已忽略，不影响启动）: %s", exc)
+        except Exception:  # pylint: disable=broad-except
+            pass
 
     log_environment()
 

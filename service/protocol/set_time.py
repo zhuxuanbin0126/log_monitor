@@ -51,9 +51,12 @@ BEIJING_TIME_ZONE: Dict[str, str] = {
 SYNC_AUTO = "auto"
 """自动校时方式：auto（动态选择，与官方模板一致）"""
 
+SYNC_NONE = "none"
+"""不使用自动校时：关闭设备自动追时，便于验证硬件 RTC 校时后的长期漂移"""
+
 
 def build_time_message(date_time_utc: str, *, ntp_hosts: Optional[List[str]] = None,
-                       sync: str = SYNC_AUTO, sync_inter_device: int = 0,
+                       sync: str = SYNC_NONE, sync_inter_device: int = 0,
                        time_zone: Optional[Dict[str, str]] = None,
                        version: int = DEFAULT_VERSION) -> Dict[str, object]:
     """构造 ``Set Time`` 消息（统一信封，补全 version/log）。
@@ -61,7 +64,7 @@ def build_time_message(date_time_utc: str, *, ntp_hosts: Optional[List[str]] = N
     Args:
         date_time_utc: ``yyyy-MM-dd HH:mm:ss`` 的 **UTC-0** 墙钟字符串
         ntp_hosts: NTP 服务器列表
-        sync: 自动校时方式（默认 ``auto``）
+        sync: 自动校时方式（默认 ``none``，禁用自动追时）
         sync_inter_device: 设备间互相校时开关（0=关）
         time_zone: 时区声明；缺省为北京时间
     """

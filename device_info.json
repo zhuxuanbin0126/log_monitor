@@ -360,6 +360,30 @@
         }
     },
     {
+        "型号": "B8H",
+        "板载Wi-Fi 2.4G": "支持",
+        "板载Wi-Fi 5G": "支持",
+        "主控型号": "RK3568",
+        "系统版本": "安卓 11",
+        "保存OTG属性": "echo peripheral > /sys/devices/platform/fe8a0000.usb2-phy/otg_mode",
+        "板载Wi-Fi 2.4G_1": "支持",
+        "板载Wi-Fi 5G_1": "支持",
+        "开关机初始化": {
+            "files": [
+                {"local": "boot_counter.sh", "remote": "/system/bin/boot_counter.sh", "desc": "开关机计数脚本"},
+                {"local": "init.rk356x.rc", "remote": "/vendor/etc/init/hw/init.rk356x.rc", "desc": "初始化配置(RK356x)"}
+            ],
+            "flag_path": "/data",
+            "extra_commands": []
+        },
+        "发送节目": {
+            "program_name": "{model}_project.tar.gz",
+            "remote_dir": "/data/media/0/MagicPlayer",
+            "restart_cmd": "am start -S cn.huidu.lcd.player/.PlayerActivity",
+            "pre_commands": []
+        }
+    },
+    {
         "型号": "C16H",
         "板载Wi-Fi 2.4G": "支持",
         "板载Wi-Fi 5G": "不支持",

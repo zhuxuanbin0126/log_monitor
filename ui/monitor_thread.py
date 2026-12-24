@@ -2,7 +2,6 @@ from PySide6.QtCore import QThread, Signal
 from business.device_monitor_service import DeviceMonitorService
 from service.batch_dispatch import run_windowed
 from service.tool_service import ToolService
-from service.device_utils import is_android_device
 from config import QUERY_MAX_WORKERS
 from service.logging_service import get_logger
 from data_models import MonitorConfig
@@ -184,9 +183,7 @@ class MonitorThread(QThread):
                 msg += f"- 设备时间: {device_data['initial_card_time']}\n"
             if 'initial_time_diff' in device_data:
                 msg += f"- 与电脑当前的时间差: {device_data['initial_time_diff']}秒\n"
-            if not is_android_device(device_id):
-                msg += "- 启动次数: 无法获取（Linux 设备无播放器）\n"
-            elif 'initial_start_count' in device_data:
+            if 'initial_start_count' in device_data:
                 msg += f"- 播放器启动次数: {device_data['initial_start_count']}\n"
             self.update_signal.emit(msg)
         else:

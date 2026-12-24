@@ -4,6 +4,7 @@ import pytest
 
 import service.adb_device_manager as adm
 from service.adb_device_manager import ADBDeviceManager
+from service.adb_service import ADBService
 
 
 def test_classify_device():
@@ -88,4 +89,96 @@ def test_execute_adb_command_does_not_root_on_other_errors(monkeypatch):
 
     assert len(calls) == 1
     assert rc == 1
+
+
+# ---------------------------------------------------------------- 临时 ADB 透传
+
+def test_enable_internet_adb_passes_temp_timer_and_mode(monkeypatch):
+    seen = []
+
+    def fake_enable(host, **kwargs):
+        seen.append((host, kwargs))
+        return True, "ok"
+
+    monkeypatch.setattr(adm, "protocol_enable_wireless_adb", fake_enable)
+    monkeypatch.setattr(
+        ADBDeviceManager, "_verify_adb_connect",
+        classmethod(lambda cls, ip, device_id: (True, "1.2.3.4:5555", "ok")))
+    monkeypatch.setattr(
+        ADBDeviceManager, "_enable_internet_adb_via_plink",
+        classmethod(lambda cls, *a, **k: pytest.fail("不应走 plink 兜底")))
+
+    ok, _ = ADBDeviceManager.enable_internet_adb(
+        "1.2.3.4", "pwd", "A3L-00-A0121",
+        timer_ms=600000, adb_mode="usb,tcp")
+
+    assert ok is True
+    assert seen == [("1.2.3.4", {"timer_ms": 600000, "adb_mode": "usb,tcp"})]
+
+
+def test_enable_internet_adb_default_keeps_tcp_permanent(monkeypatch):
+    """不传 timer_ms/adb_mode 时调用参数与改造前一致（纯位置参数、默认永久 tcp）。"""
+    seen = []
+
+    def fake_enable(host, **kwargs):
+        seen.append((host, kwargs))
+        return True, "ok"
+
+    monkeypatch.setattr(adm, "protocol_enable_wireless_adb", fake_enable)
+    monkeypatch.setattr(
+        ADBDeviceManager, "_verify_adb_connect",
+        classmethod(lambda cls, ip, device_id: (True, "1.2.3.4:5555", "ok")))
+
+    ok, _ = ADBDeviceManager.enable_internet_adb("1.2.3.4", "pwd", "A3L-00-A0121")
+
+    assert ok is True
+    assert seen == [("1.2.3.4", {})]
+
+
+def test_enable_internet_adb_plink_fallback_receives_timer(monkeypatch):
+    plink_calls = []
+
+    monkeypatch.setattr(adm, "protocol_enable_wireless_adb",
+                        lambda host, **kwargs: (False, "不支持"))
+    monkeypatch.setattr(
+        ADBDeviceManager, "_enable_internet_adb_via_plink",
+        classmethod(lambda cls, ip, password, timer_ms=None: plink_calls.append(timer_ms)))
+    monkeypatch.setattr(
+        ADBDeviceManager, "_verify_adb_connect",
+        classmethod(lambda cls, ip, device_id: (True, "1.2.3.4:5555", "ok")))
+
+    ok, _ = ADBDeviceManager.enable_internet_adb(
+        "1.2.3.4", "pwd", "A3L-00-A0121",
+        timer_ms=600000, adb_mode="usb,tcp")
+
+    assert ok is True
+    assert plink_calls == [600000]
+
+
+def test_ensure_adb_connected_forwards_timer_and_mode(monkeypatch):
+    calls = []
+    pooled = [None, "1.2.3.4:5555"]
+
+    monkeypatch.setattr(
+        ADBDeviceManager, "_get_pooled_connection",
+        classmethod(lambda cls, ip: pooled.pop(0) if pooled else None))
+    monkeypatch.setattr(ADBDeviceManager, "_put_pooled_connection",
+                        classmethod(lambda cls, ip, serial: None))
+    monkeypatch.setattr(ADBService, "disconnect_device",
+                        staticmethod(lambda ip: ("", "", 0)))
+    monkeypatch.setattr(ADBService, "connect",
+                        staticmethod(lambda ip: ("", "failed", 1)))
+    monkeypatch.setattr(adm.time, "sleep", lambda seconds: None)
+    monkeypatch.setattr(
+        ADBDeviceManager, "enable_internet_adb",
+        classmethod(lambda cls, ip, password, device_id, timer_ms=None, adb_mode=None:
+                    (calls.append((ip, password, device_id, timer_ms, adb_mode))
+                     or (True, "ok"))))
+
+    ok, serial = ADBDeviceManager.ensure_adb_connected(
+        "1.2.3.4", "pwd", "A3L-00-A0121",
+        timer_ms=600000, adb_mode="usb,tcp")
+
+    assert ok is True and serial == "1.2.3.4:5555"
+    assert calls == [("1.2.3.4", "pwd", "A3L-00-A0121", 600000, "usb,tcp")]
 

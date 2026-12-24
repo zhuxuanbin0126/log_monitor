@@ -16,7 +16,9 @@ from service.device_utils import (
     ADB_CMD, run_command, get_tool_path, is_android_device,
 )
 from service.logging_service import get_logger
-from service.protocol.set_query import enable_wireless_adb as protocol_enable_wireless_adb
+from service.protocol.set_query import (
+    ADB_MODE_TCP, enable_wireless_adb as protocol_enable_wireless_adb,
+)
 from config import USE_PROTOCOL_QUERY
 
 logger = get_logger(__name__)
@@ -51,6 +53,30 @@ class ADBDeviceManager:
         return "unknown"
 
     @classmethod
+    def check_adb_toggle_eligibility(cls, device_infos):
+        """判断选中设备能否批量开/关 ADB：必须全部为 Android 且 IP 已就绪。
+
+        Returns:
+            ``(eligible, reason)``；不可用时 ``reason`` 说明原因（如包含 Linux 设备）。
+        """
+        devices = list(device_infos or [])
+        if not devices:
+            return False, "请先勾选 Android 设备"
+        non_android = [
+            str(info.get('id', '')) for info in devices
+            if not is_android_device(str(info.get('id', '')))
+        ]
+        if non_android:
+            return False, ("仅 Android 设备支持开关 ADB；当前包含非 Android 设备: "
+                           + ", ".join(non_android))
+        missing_ip = [
+            str(info.get('id', '')) for info in devices if not info.get('ip')
+        ]
+        if missing_ip:
+            return False, "设备 IP 未就绪: " + ", ".join(missing_ip)
+        return True, ""
+
+    @classmethod
     def get_cached_status(cls, device_id):
         """获取缓存的 ADB 状态"""
         with cls._cache_lock:
@@ -82,20 +108,26 @@ class ADBDeviceManager:
             return False, str(e)
 
     @classmethod
-    def enable_internet_adb(cls, ip, password, device_id):
+    def enable_internet_adb(cls, ip, password, device_id,
+                            timer_ms=None, adb_mode=ADB_MODE_TCP):
         """
         对 Android 设备开启网络 ADB：
-        1. 优先走 MagicPlayer 协议 Set Development（adbMode=tcp, adbTimer=0）
+        1. 优先走 MagicPlayer 协议 Set Development（默认 adbMode=tcp, adbTimer=0）
         2. 协议未启用/未生效时回落 plink：setprop 开网络 ADB + 重启 adbd
         3. 统一用 adb connect 实际验证连通性（而非仅 getprop）
+
+        Args:
+            timer_ms: 可选临时时长（ms，>0 时设备侧倒计时自动关闭）；None 保持永久
+            adb_mode: 可选开启模式（默认 ``tcp``；发节目前置用 ``usb,tcp``）
 
         返回: (success: bool, message: str)
         """
         try:
-            protocol_ok, protocol_msg = cls._try_protocol_enable_wireless_adb(ip, device_id)
+            protocol_ok, protocol_msg = cls._try_protocol_enable_wireless_adb(
+                ip, device_id, timer_ms=timer_ms, adb_mode=adb_mode)
             if not protocol_ok:
                 _log("INFO", f"{device_id} 协议通道不可用（{protocol_msg}），走 plink 兜底")
-                cls._enable_internet_adb_via_plink(ip, password)
+                cls._enable_internet_adb_via_plink(ip, password, timer_ms=timer_ms)
 
             _log("INFO", f"正在验证 {device_id} ADB 连通性...")
             ok, serial, detail = cls._verify_adb_connect(ip, device_id)
@@ -107,7 +139,7 @@ class ADBDeviceManager:
             # 协议下发成功但端口未通 → 再用 plink 重启 adbd 后重试一次
             if protocol_ok:
                 _log("WARN", f"协议开启后 adb connect 未连通（{detail}），回落 plink 重试")
-                cls._enable_internet_adb_via_plink(ip, password)
+                cls._enable_internet_adb_via_plink(ip, password, timer_ms=timer_ms)
                 ok, serial, detail = cls._verify_adb_connect(ip, device_id)
                 if ok:
                     _log("INFO", f"{device_id} 网络 ADB 已开启（plink 兜底），serial={serial}")
@@ -126,8 +158,14 @@ class ADBDeviceManager:
             return False, str(e)
 
     @classmethod
-    def _enable_internet_adb_via_plink(cls, ip, password):
-        """plink 兜底：setprop 持久化开启网络 ADB + 重启 adbd 服务。"""
+    def _enable_internet_adb_via_plink(cls, ip, password, timer_ms=None):
+        """plink 兜底：setprop 持久化开启网络 ADB + 重启 adbd 服务。
+
+        shortcut: plink 通道无法设置设备侧 ``adbTimer``（只能持久化开启），
+        传了临时时长时仅记录告警，需临时 ADB 应走协议通道。
+        """
+        if timer_ms is not None and int(timer_ms) > 0:
+            _log("WARN", f"{ip} plink 兜底只能永久开启网络 ADB，临时时长 {timer_ms}ms 未生效")
         plink_exe = get_tool_path('plink.exe')
         base_cmd = f'echo y | "{plink_exe}" -batch -l root -pw "{password}" "{ip}"'
 
@@ -146,19 +184,25 @@ class ADBDeviceManager:
         time.sleep(2)
 
     @classmethod
-    def _try_protocol_enable_wireless_adb(cls, ip, device_id):
-        """协议 Set Development 开启无线 ADB；返回 ``(是否成功, 说明)``。"""
+    def _try_protocol_enable_wireless_adb(cls, ip, device_id, timer_ms=None,
+                                          adb_mode=ADB_MODE_TCP):
+        """协议 Set Development 开启 ADB；返回 ``(是否成功, 说明)``。"""
         if not USE_PROTOCOL_QUERY:
             return False, "协议通道未启用"
+        kwargs = {}
+        if timer_ms is not None:
+            kwargs["timer_ms"] = timer_ms
+        if adb_mode != ADB_MODE_TCP:
+            kwargs["adb_mode"] = adb_mode
         try:
-            ok, msg = protocol_enable_wireless_adb(ip)
+            ok, msg = protocol_enable_wireless_adb(ip, **kwargs)
         except Exception as e:
-            _log("WARN", f"{device_id} 协议开启无线 ADB 异常: {e}")
+            _log("WARN", f"{device_id} 协议开启 ADB 异常: {e}")
             return False, f"协议异常: {e}"
         if ok:
-            _log("INFO", f"{device_id} 已通过协议下发开启无线 ADB: {msg}")
+            _log("INFO", f"{device_id} 已通过协议下发开启 ADB: {msg}")
         else:
-            _log("WARN", f"{device_id} 协议开启无线 ADB 失败: {msg}")
+            _log("WARN", f"{device_id} 协议开启 ADB 失败: {msg}")
         return ok, msg
 
     @classmethod
@@ -209,13 +253,16 @@ class ADBDeviceManager:
             cls._connection_pool.pop(ip, None)
 
     @classmethod
-    def ensure_adb_connected(cls, ip, password, device_id, max_attempts=2):
+    def ensure_adb_connected(cls, ip, password, device_id, max_attempts=2,
+                             timer_ms=None, adb_mode=ADB_MODE_TCP):
         """
         确保 Android 设备 ADB 已连接。优先使用连接池缓存，减少重复 connect/root。
         流程：
         1. 检查连接池是否已有有效 serial
         2. 直接 adb connect 验证/建立连接
-        3. 若失败则通过 plink 开启网络 ADB（enable_internet_adb 内部会验证连通性）
+        3. 若失败则通过协议/plink 开启网络 ADB（enable_internet_adb 内部会验证连通性）
+
+        ``timer_ms`` / ``adb_mode`` 仅在需要开启时透传给 :meth:`enable_internet_adb`。
 
         返回: (success: bool, serial: str)
         """
@@ -246,7 +293,8 @@ class ADBDeviceManager:
             # 3. 直接连接失败，通过 plink 开启网络 ADB（仅最后一次尝试）
             if attempt == max_attempts - 1:
                 _log("WARN", f"ADB 直接连接失败，尝试开启网络 ADB: {device_id}")
-                ok, msg = cls.enable_internet_adb(ip, password, device_id)
+                ok, msg = cls.enable_internet_adb(
+                    ip, password, device_id, timer_ms=timer_ms, adb_mode=adb_mode)
                 if ok:
                     # enable_internet_adb 已把成功连接放入连接池
                     cached_serial = cls._get_pooled_connection(ip)

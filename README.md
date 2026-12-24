@@ -311,7 +311,24 @@ pyinstaller log_monitor.spec
 
 ## 📝 更新日志
 
-### v1.0.7.1 (当前版本)
+### v1.0.7.2 (当前版本)
+- ✅ **Linux SDK 1.0 协议接入**：TCP 9527 两级握手 + AES 受保护通道；Linux 常规系列主版本/设备名/MAC/时间走协议读取（不可用回落 SSH），Linux 校时 `SetTimeInfo` 优先，Linux SSH 状态查询与开关走 `GetSshEnable`/`SetSshEnable`
+- ✅ **Linux 协议发送节目与 SSH 导入/导出**：`.boo`/`project.tar.gz` 解析与素材 md5 校验 → SDK1 文件更新上传 → `GetAllProgram`/`GetScreenInfo`/`GetPlayStatus` 回读校验；协议不可用时 SSH/SFTP 兜底导入，节目导出走 SSH/SFTP
+- ✅ **Linux 节目包解析**：支持 Android `PlayTask/`+`Resource/` 与 Linux `.boo`+素材包，解析对话框展示节目/素材清单
+- ✅ **节目导出与截图预览**：新增「导出节目」（落盘 `<设备ID>/project.tar.gz` 并解析）与「预览截图」（有存档直接显示，无存档协议抓一张）
+- ✅ **Android / Linux 统一 SSH 开关与 SSH 状态列**：按设备类型自动路由协议（Android 10001 / Linux 9527，Q910 禁用并提示）；设备列表新增「SSH」状态列
+- ✅ **通信管理弹窗**：监听 9527/10001 开关、心跳周期（1~300 秒，默认 5 秒）、手动找卡偏好，保存即生效并落盘 `output/comm_settings.json`
+- ✅ **批量开关 ADB 与时长设置**：Android 批量开/关 ADB，ADB/SSH 时长按秒输入（0=长期）
+- ✅ **Linux 播放器启动次数**：SSH 执行 `runBoxPlayer.sh --start_count`
+- ✅ **查询结果导出**：最近一次「查询全部信息」自动/手动导出 xlsx
+- ✅ **布局重构与空白修复**：控制面板按「查询/节目/设备维护/运维服务/任务控制」两列分组，窄窗口不裁切、不留大片空白
+- ✅ **帮助菜单改为启动自动检查更新**：移除手动「检查更新」入口，启动后自动检查并后台下载，失败不打扰
+- ✅ **找卡过滤与收包改进**：型号合并 `device_info.json`（新增 B8H、D36 等）；UDP 静默窗口/最短扫描 8 秒、一次排空收包，后台心跳默认 5 秒、8 轮未应答才判离线
+- ✅ **校时默认禁用设备自动校时**：`Set Time` 默认 `sync=none`
+- ✅ **查询/监控调度**：首次检查并发可中断、派发前 TCP 探测与 SSH 预检、汇总单列「离线未完成」
+- ✅ 更新应用成功/失败均写入 `update` 日志
+
+### v1.0.7.1
 - ✅ 新增客户端在线/增量更新器（`business/update/`）：启动检查并下载变化文件、Range 断点续传、sha256 校验、journal 回滚，重启软件生效；菜单「帮助 → 检查更新...」可手动检查
 - ✅ 新增 Inno Setup 薄外壳安装版（`installer/`）：`%LOCALAPPDATA%\Programs\log_monitor` 用户级安装，含开始菜单/桌面快捷方式与卸载项，卸载按选择保留或删除运行数据
 - ✅ 服务端 feed 与 nginx 下载链接：`http://192.168.1.23:8082/feed/manifest.json`、安装版与 zip 直链

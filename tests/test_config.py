@@ -9,6 +9,7 @@ def test_supported_dev_types_is_immutable_tuple():
     assert isinstance(config.SUPPORTED_DEV_TYPES, tuple)
     assert 'H16' in config.SUPPORTED_DEV_TYPES
     assert 'H20' in config.SUPPORTED_DEV_TYPES
+    assert 'B8H' in config.SUPPORTED_DEV_TYPES
 
 
 def test_get_device_list_pattern():

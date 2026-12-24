@@ -159,13 +159,30 @@ class FakeSession:
                               uploaded_bytes=sum(f.size for f in files))
 
 
-def test_send_program_rejects_linux_stage(monkeypatch, tmp_path):
+def test_send_program_rejects_unsupported_device_stage(monkeypatch, tmp_path):
     monkeypatch.setattr(svc, "is_android_device", lambda _id: False)
     result = svc.ProtocolProgramService.send_program(
-        "D16-0001", "1.2.3.4", "pw", str(tmp_path / "pkg.tar.gz"))
+        "XYZ-0001", "1.2.3.4", "pw", str(tmp_path / "pkg.tar.gz"))
     assert result.success is False
     assert "检查协议通道" in result.error
-    assert "Android" in result.error
+    assert "Android" in result.error and "Linux" in result.error
+
+
+def test_send_program_dispatches_linux_to_linux_service(monkeypatch, tmp_path):
+    calls = []
+
+    def fake_send(device_id, ip, package_path, progress=None, cancel_event=None,
+                  password=""):
+        calls.append((device_id, ip, package_path, password))
+        return svc.OperationResult(True, data="linux ok")
+
+    monkeypatch.setattr(
+        "business.linux_program_service.send_linux_program", fake_send)
+    result = svc.ProtocolProgramService.send_program(
+        "C08L-00-A0920", "192.168.81.110", "pw", str(tmp_path / "C08L.boo"))
+    assert result.success is True and result.data == "linux ok"
+    assert calls == [("C08L-00-A0920", "192.168.81.110",
+                      str(tmp_path / "C08L.boo"), "pw")]
 
 
 def test_send_program_rejects_protocol_unavailable_stage(monkeypatch, tmp_path):

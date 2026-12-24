@@ -86,7 +86,7 @@ class ScreenshotService:
         """捕获设备屏幕截图，返回 OperationResult（成功时 data 为文件路径）。"""
         os.makedirs(screenshot_path, exist_ok=True)
 
-        supported_dev_types = ["H6", "H8", "H4K", "B6L", "B8L", "A3L", "A4L", "A5L", "A6L", "C16H", "H16", "H20"]
+        supported_dev_types = ["H6", "H8", "H4K", "B6L", "B8L", "B8H", "A3L", "A4L", "A5L", "A6L", "C16H", "H16", "H20"]
         dev_type_prefix = device_id.split('-')[0] if '-' in device_id else device_id
 
         if dev_type_prefix not in supported_dev_types:

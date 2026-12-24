@@ -60,7 +60,8 @@ def test_android_upgrade_program_writes_through_fuse_view(monkeypatch, tmp_path)
     assert calls["exec"][-1] == ("am start -S cn.huidu.lcd.player/.PlayerActivity", True)
 
 
-def test_linux_upgrade_program_keeps_configured_remote_dir(monkeypatch, tmp_path):
+def test_linux_upgrade_program_is_rejected(monkeypatch, tmp_path):
+    """旧「发送节目」仅 Android 可用；Linux 设备明确引导到「协议发送节目」。"""
     local = tmp_path / "D16_project.tar.gz"
     local.write_bytes(b"pkg")
     config = {
@@ -73,8 +74,6 @@ def test_linux_upgrade_program_keeps_configured_remote_dir(monkeypatch, tmp_path
     result = _service().upgrade_program(
         "192.168.80.3", "pw", "D16-D00-A0003", "Linux",
         custom_file_paths={"D16": str(local)})
-    assert result.success is True
-    assert calls["push"][0][1] == "/root/Box/project/project.tar.gz"
-    assert calls["exec"][0] == ("rm /root/Box/project/*.*", True)
-    extract_cmd, _ = calls["exec"][1]
-    assert "-C /root/Box/project" in extract_cmd
+    assert result.success is False
+    assert "Android" in result.error and "协议发送节目" in result.error
+    assert calls == {"push": [], "exec": []}

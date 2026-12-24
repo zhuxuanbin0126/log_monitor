@@ -7,13 +7,16 @@ import time
 import os
 import threading
 from typing import Dict, Optional, Tuple
+from service.batch_dispatch import run_windowed
 from service.device_utils import fuse_storage_path
 from service.tool_service import ToolService
+from service import ssh_service
+from service.protocol import linux_sdk1
 from service.data_processing_service import DataProcessingService
 from service.file_service import FileService
 from config import (
     get_base_dir, time_diff_threshold, daily_time_diff_threshold,
-    tool_path, program_path, LOG_DIR, USE_PROTOCOL_QUERY,
+    tool_path, program_path, LOG_DIR, USE_PROTOCOL_QUERY, QUERY_MAX_WORKERS,
 )
 from device_config import get_init_config, get_upgrade_config
 from business.screenshot_service import ScreenshotService
@@ -255,8 +258,12 @@ class DeviceMonitorService:
                     True, data=f"{device_id} 时间已校时成功（协议），本机时间为：{local_now}")
             logger.info("设备 %s 协议校时不可用（%s），回落 ntpdate 推送", device_id, msg)
 
-        # ---- Linux：SSH 直接设时（以本机时钟为准） ----
+        # ---- Linux：协议 SetTimeInfo 优先，失败回落 SSH 直接设时 ----
         if not is_android:
+            if USE_PROTOCOL_QUERY and ssh_service.supports_linux_protocol(device_id):
+                result = self._set_time_over_linux_protocol(ip, device_id)
+                if result is not None:
+                    return result
             result = self._set_time_over_ssh(ip, password, device_id)
             if result is not None:
                 return result
@@ -289,7 +296,67 @@ class DeviceMonitorService:
             return OperationResult(False, error=f"{device_id} 设置时间失败 - {str(e)}")
 
     TIME_VERIFY_TOLERANCE_SECONDS = 30
-    """SSH 设时后允许的 epoch 偏差（秒）：超过即判定未生效，回落 ntpdate"""
+    """设时后允许的 epoch 偏差（秒）：超过即判定未生效，回落下一通道"""
+
+    @staticmethod
+    def _parse_linux_protocol_time(text):
+        """把协议 ``GetTimeInfo.time``（UTC 字符串）转为带 UTC 时区的 datetime。"""
+        return parse_device_datetime(text)
+
+    def _set_time_over_linux_protocol(self, ip, device_id):
+        """Linux 协议校时：读原时区 → SetTimeInfo 下发当前 UTC（sync=none）→ 回读校验。
+
+        Returns:
+            成功返回 :class:`OperationResult`；未生效返回 ``None``（交调用方回落 SSH）。
+        """
+        try:
+            current, error = linux_sdk1.get_time_info(ip)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.info("设备 %s 协议读时间异常（%s），回落 SSH 校时", device_id, exc)
+            return None
+        if error or not current:
+            logger.info("设备 %s 协议读时间不可用（%s），回落 SSH 校时", device_id, error)
+            return None
+
+        timezone_text = current.get("timezone") or (
+            "(UTC+08:00)Beijing,Chongqing,HongKong,Urumchi")
+        summer = (current.get("summer") or "false").strip().lower() in ("true", "1")
+        server_list = current.get("server_list") or ""
+        time_utc = datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            ok, message = linux_sdk1.set_time_info(
+                ip, timezone_text, time_utc, summer=summer, sync="none",
+                server_list=server_list)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.info("设备 %s 协议 SetTimeInfo 异常（%s），回落 SSH 校时", device_id, exc)
+            return None
+        if not ok:
+            logger.info("设备 %s 协议 SetTimeInfo 未生效（%s），回落 SSH 校时",
+                        device_id, message)
+            return None
+
+        try:
+            check, check_error = linux_sdk1.get_time_info(ip)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.info("设备 %s 协议校时后回读异常（%s），判定未生效", device_id, exc)
+            return None
+        if check_error or not check:
+            logger.info("设备 %s 协议校时后回读失败（%s），判定未生效", device_id, check_error)
+            return None
+        device_dt = self._parse_linux_protocol_time(check.get("time"))
+        if device_dt is None:
+            logger.info("设备 %s 协议校时后回读时间无法解析（%r）",
+                        device_id, check.get("time"))
+            return None
+        skew = abs(int(device_dt.timestamp()) - int(time.time()))
+        if skew > self.TIME_VERIFY_TOLERANCE_SECONDS:
+            logger.info("设备 %s 协议校时后 epoch 偏差 %ss（阈值 %ss），判定未生效",
+                        device_id, skew, self.TIME_VERIFY_TOLERANCE_SECONDS)
+            return None
+        shown = device_dt.astimezone(BEIJING_TZ).strftime('%Y-%m-%d %H:%M:%S')
+        logger.info("设备 %s 协议校时成功（偏差 %ss，设备显示 %s）", device_id, skew, shown)
+        return OperationResult(
+            True, data=f"{device_id} 时间已校时成功（协议），时间为：{shown}")
 
     def _set_time_over_ssh(self, ip, password, device_id):
         """Linux 校时：以本机时钟为基准，两次 SSH 往返完成设时并校验。
@@ -359,6 +426,13 @@ class DeviceMonitorService:
         """
         try:
             dev_type_prefix = device_id.split('-')[0]
+            if not ToolService.is_android_device(device_id):
+                return OperationResult(
+                    False,
+                    error=(f"{device_id} 旧「发送节目」仅支持 Android 设备"
+                           "（ADB 推包+解压+重启播放器）；Linux 设备请使用「协议发送节目」"
+                           "（Linux SDK1 协议）"),
+                )
             
             # 从 device_info.json 动态加载发送节目配置
             upgrade_config = get_upgrade_config(dev_type_prefix)
@@ -511,15 +585,37 @@ class DeviceMonitorService:
                 'formatted_uptime': "N/A"
             }
     
+    def _linux_protocol_time(self, device_id, ip):
+        """Linux 协议 GetTimeInfo 取设备时间（UTC）→ datetime；不可用返回 None。"""
+        if not USE_PROTOCOL_QUERY or not ssh_service.supports_linux_protocol(device_id):
+            return None
+        try:
+            info, error = linux_sdk1.get_time_info(ip)
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.debug("设备 %s Linux 协议 GetTimeInfo 异常: %s", device_id, exc)
+            return None
+        if error or not info:
+            logger.info("设备 %s Linux 协议 GetTimeInfo 不可用: %s", device_id, error)
+            return None
+        device_dt = parse_device_datetime(info.get("time"))
+        if device_dt is None:
+            logger.info("设备 %s Linux 协议时间无法解析: %r", device_id, info.get("time"))
+        return device_dt
+
     def get_device_time_info(self, ip, password, device_id):
         """
         获取设备时间信息（协议优先，失败回落 adb/SSH 一次往返）
         """
-        status = self._protocol_status(ip, device_id)
-        if status:
-            device_datetime = parse_device_datetime(status.get("date_time"))
+        if not ToolService.is_android_device(device_id):
+            device_datetime = self._linux_protocol_time(device_id, ip)
             if device_datetime is not None:
                 return build_device_time_info(device_datetime)
+        else:
+            status = self._protocol_status(ip, device_id)
+            if status:
+                device_datetime = parse_device_datetime(status.get("date_time"))
+                if device_datetime is not None:
+                    return build_device_time_info(device_datetime)
 
         legacy = self._legacy_status(device_id, ip, password)
         date_result = legacy[0] if legacy else ""
@@ -556,13 +652,18 @@ class DeviceMonitorService:
     
     def get_start_count(self, ip, password, device_id):
         """
-        获取播放器启动次数（Android 走协议 exec 优先、adb/SSH 兜底）。
+        获取播放器启动次数。
 
-        **Linux 设备（C08L/C16L/D16/D36）本身没有 MagicPlayer 播放器概念**，
-        因此恒为「无法获取」，也不再尝试任何协议/取数命令。
+        - Android：协议加密 ``Command.exec`` 优先，失败回落 adb/SSH；
+        - Linux：先经协议 ``SetSshEnable`` 确保 SSH 可用，再执行设备端启动次数
+          脚本（``runBoxPlay.sh`` / ``runBoxPlayer.sh --start_count``），按阶段报错。
         """
         if not ToolService.is_android_device(device_id):
-            return "无法获取"
+            value, error = ssh_service.read_linux_start_count(ip, password, device_id)
+            if error:
+                logger.warning("[启动次数] %s 获取失败: %s", device_id, error)
+                return f"Error: {error}"
+            return value
 
         start_count_script = "getprop huidu.player.start_count"
 
@@ -760,8 +861,6 @@ class DeviceMonitorService:
                 'difference': '获取设备时间信息失败',
             })
         if monitor_start_count:
-            if not ToolService.is_android_device(device_id):
-                return          # Linux 无播放器概念，无「启动次数获取失败」之说
             if not start_count or "Error" in str(start_count):
                 errors.append({
                     'type': '启动次数获取失败',
@@ -775,9 +874,6 @@ class DeviceMonitorService:
             if device_id not in self.device_data:
                 self.device_data[device_id] = {}
             self.device_data[device_id]['last_uptime'] = formatted_uptime
-            if not ToolService.is_android_device(device_id):
-                # Linux 无播放器概念 → 启动次数恒为「无法获取」
-                self.device_data[device_id]['last_start_count'] = '无法获取'
     
     def capture_screenshot(self, device_id, ip, password, system_type, screenshot_path="./screenshot"):
         """捕获设备屏幕截图"""
@@ -854,3 +950,215 @@ class DeviceMonitorService:
             ok_ids_file = f"{self.base_dir}/{self.dev_type}_{datetime.now().strftime('%Y%m%d')}.log"
             if os.path.exists(ok_ids_file):
                 os.remove(ok_ids_file)
+
+
+def _check_one_device_first_time(device_info, monitor_service, monitor_time,
+                                 monitor_boot, monitor_start_count,
+                                 capture_screenshot, screenshot_path):
+    """首次检查单台设备（并发池线程内执行，只做网络取数，不写共享计数）。"""
+    device_id = device_info['id']
+    ip = device_info['ip']
+    password = device_info['password']
+    outcome = {
+        'device_info': device_info,
+        'device_id': device_id,
+        'ip': ip,
+        'offline_error': None,
+        'errors': None,
+        'has_device_data': False,
+        'device_data': None,
+        'screenshot': None,
+    }
+    try:
+        errors = monitor_service.check_device_status(
+            device_id, ip, password,
+            monitor_time=monitor_time,
+            monitor_boot=monitor_boot,
+            monitor_start_count=monitor_start_count,
+        )
+        outcome['errors'] = errors
+        if device_id in monitor_service.device_data:
+            outcome['has_device_data'] = True
+            outcome['device_data'] = monitor_service.device_data[device_id].copy()
+        if capture_screenshot:
+            try:
+                screenshot_result = monitor_service.capture_screenshot(
+                    device_id, ip, password, "Android", screenshot_path
+                )
+                if screenshot_result.success:
+                    outcome['screenshot'] = {'success': True, 'data': screenshot_result.data}
+                else:
+                    outcome['screenshot'] = {'success': False, 'error': screenshot_result.error}
+            except Exception as e:  # pylint: disable=broad-except
+                outcome['screenshot'] = {'success': False, 'exception': str(e)}
+    except Exception as e:  # pylint: disable=broad-except
+        outcome['offline_error'] = str(e)
+    return outcome
+
+
+def check_devices_first_time(selected_devices, monitor_service,
+                             monitor_time, monitor_boot, monitor_start_count,
+                             capture_screenshot, screenshot_path,
+                             should_stop=None, on_progress=None, on_log=None,
+                             max_workers=QUERY_MAX_WORKERS):
+    """首次检查选中设备：并行检测在线状态/截图，汇总口径与旧串行循环一致。
+
+    同时最多 `max_workers` 台（默认 `QUERY_MAX_WORKERS`）；`should_stop` 为真时
+    不再派发新设备，已在跑的当台收尾后保留结果。Qt-free，便于离线单测。
+    """
+    devices = list(selected_devices)
+    total = len(devices)
+    result = {
+        'devices': [],
+        'total': total,
+        'checked': 0,
+        'stopped': False,
+        'first_time_data': {},
+        'online_count': 0,
+        'offline_count': 0,
+        'error_count': 0,
+        'time_failed_devices': [],
+        'boot_failed_devices': [],
+        'start_count_failed_devices': [],
+        'screenshot_failed_devices': [],
+    }
+    if not devices:
+        return result
+
+    log = on_log if on_log is not None else (lambda _message: None)
+
+    def _record_completed(item):
+        result['devices'].append(item)
+        result['checked'] = len(result['devices'])
+        if on_progress is not None:
+            on_progress(result['checked'], total)
+
+    def _handle_result(_item, outcome):
+        device_id = outcome['device_id']
+        ip = outcome['ip']
+        if outcome['offline_error'] is not None:
+            result['offline_count'] += 1
+            log(f"设备 {device_id} ({ip}) 离线或无法连接: {outcome['offline_error']}")
+        else:
+            device_data = outcome['device_data']
+            if outcome['has_device_data'] and device_data is not None:
+                result['first_time_data'][device_id] = device_data
+                if (monitor_time and
+                        ('initial_card_time' not in device_data or
+                         device_data.get('initial_card_time') == 'N/A')):
+                    result['time_failed_devices'].append(device_id)
+                    log(f"设备 {device_id} ({ip}) 设备时间获取失败")
+                if (monitor_boot and
+                        ('initial_boot_time' not in device_data or
+                         device_data.get('initial_boot_time') == 'N/A')):
+                    result['boot_failed_devices'].append(device_id)
+                    log(f"设备 {device_id} ({ip}) 启动时间获取失败")
+                if (monitor_start_count and
+                        ('initial_start_count' not in device_data or
+                         device_data.get('initial_start_count') == 'N/A')):
+                    result['start_count_failed_devices'].append(device_id)
+                    log(f"设备 {device_id} ({ip}) 启动次数获取失败")
+
+            errors = outcome['errors'] or []
+            if errors:
+                result['error_count'] += 1
+                log(f"设备 {device_id} ({ip}) 存在错误: {len(errors)} 个")
+            else:
+                result['online_count'] += 1
+                time_diff = (device_data or {}).get('initial_time_diff', 0)
+                if abs(time_diff) > 3:
+                    log(f"设备 {device_id} ({ip}) 在线，但存在时间异常，时间差: {time_diff}s")
+                else:
+                    log(f"设备 {device_id} ({ip}) 在线，状态正常")
+
+            shot = outcome['screenshot']
+            if shot is not None:
+                if shot.get('success'):
+                    log(f"设备 {device_id} ({ip}) 截图成功: {shot.get('data')}")
+                elif 'exception' in shot:
+                    result['screenshot_failed_devices'].append(device_id)
+                    log(f"设备 {device_id} ({ip}) 截图时出错: {shot['exception']}")
+                else:
+                    result['screenshot_failed_devices'].append(device_id)
+                    log(f"设备 {device_id} ({ip}) 截图失败: {shot.get('error')}")
+        _record_completed(outcome['device_info'])
+
+    def _handle_error(item, exc):
+        device_id = item.get('id', '?') if isinstance(item, dict) else '?'
+        ip = item.get('ip', '?') if isinstance(item, dict) else '?'
+        result['offline_count'] += 1
+        log(f"设备 {device_id} ({ip}) 离线或无法连接: {exc}")
+        _record_completed(item)
+
+    def _worker(item):
+        return _check_one_device_first_time(
+            item, monitor_service, monitor_time, monitor_boot,
+            monitor_start_count, capture_screenshot, screenshot_path)
+
+    workers = min(total, max(1, int(max_workers)))
+    run_windowed(devices, _worker, max_workers=workers,
+                 should_stop=should_stop,
+                 on_result=_handle_result, on_error=_handle_error)
+    result['checked'] = len(result['devices'])
+    result['stopped'] = bool(should_stop is not None and should_stop())
+    return result
+
+
+def build_monitor_summary(selected_devices, online_count, offline_count,
+                          error_count, first_time_data, dev_type,
+                          delay_time, monitor_time, monitor_boot,
+                          monitor_start_count, capture_screenshot,
+                          time_failed_devices, boot_failed_devices,
+                          start_count_failed_devices, screenshot_failed_devices):
+    """构建首次检测的监控摘要文本"""
+    time_error_count = 0
+    time_error_devices = []
+    time_error_details = []
+    for device_id, data in first_time_data.items():
+        time_diff = data.get('initial_time_diff', 0)
+        if abs(time_diff) > 3:
+            time_error_count += 1
+            time_error_devices.append(device_id)
+            time_error_details.append(f"{device_id} ({time_diff}秒)")
+
+    items = []
+    if monitor_time:
+        items.append('设备时间')
+    if monitor_boot:
+        items.append('启动时间')
+    if monitor_start_count:
+        items.append('启动次数')
+    if capture_screenshot:
+        items.append('截图')
+
+    summary = "监控摘要:\n"
+    summary += f"总设备数: {len(selected_devices)}\n"
+    summary += f"在线设备数: {online_count}\n"
+    summary += f"离线设备数: {offline_count}\n"
+    summary += f"存在错误的设备数: {error_count}\n"
+    summary += f"存在时间异常的设备数: {time_error_count}\n"
+    summary += f"监控类型: {dev_type}\n"
+    summary += f"查询间隔: {delay_time}秒\n"
+    summary += f"监控项目: {'、'.join(items)}\n"
+
+    if time_error_devices:
+        summary += f"时间异常设备: {', '.join(time_error_details)}\n"
+        summary += "时间异常处理: 以当前时间差为基准，后续监控只关注日均偏差是否大于±3s\n"
+
+    if time_failed_devices:
+        summary += f"设备时间获取失败设备: {', '.join(time_failed_devices)}\n"
+        summary += "设备时间获取失败处理: 后续监控将不对这些设备进行设备时间检测\n"
+
+    if boot_failed_devices:
+        summary += f"启动时间获取失败设备: {', '.join(boot_failed_devices)}\n"
+        summary += "启动时间获取失败处理: 后续监控将不对这些设备进行启动时间检测\n"
+
+    if start_count_failed_devices:
+        summary += f"启动次数获取失败设备: {', '.join(start_count_failed_devices)}\n"
+        summary += "启动次数获取失败处理: 后续监控将不对这些设备进行启动次数检测\n"
+
+    if screenshot_failed_devices:
+        summary += f"截图失败设备: {', '.join(screenshot_failed_devices)}\n"
+        summary += "截图失败处理: 后续监控将不对这些设备进行截图操作\n"
+
+    return summary

@@ -27,7 +27,7 @@ import hashlib
 import os
 import posixpath
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 from xml.etree import ElementTree
 
 from business.playtask_codec import build_playtask, file_type_of
@@ -115,6 +115,8 @@ class BooAsset:
     size: int = 0
     local_path: str = ""
     exists: bool = False
+    package_path: str = ""
+    """素材在节目包内的相对路径（仅压缩包解析时填充）。"""
 
 
 @dataclass
@@ -163,14 +165,15 @@ def _attr_map(el: ElementTree.Element) -> Dict[str, str]:
     return out
 
 
-def _file_items(el: ElementTree.Element) -> List[Tuple[str, str]]:
-    items: List[Tuple[str, str]] = []
+def _file_items(el: ElementTree.Element) -> List[Tuple[str, str, str]]:
+    items: List[Tuple[str, str, str]] = []
     for child in el:
         if child.tag != "List" or child.get("Name") != "__FileList__":
             continue
         for item in child:
             if item.tag == "ListItem":
-                items.append((item.get("FileName", ""), item.get("FileKey", "")))
+                items.append((item.get("FileName", ""), item.get("FileKey", ""),
+                              item.get("MD5", "")))
     return items
 
 
@@ -349,14 +352,16 @@ class _BooConverter:
         files = _file_items(el)
         if wtag == "Image":
             raw_name = files[0][0] if files else ""
-            logical = (self.register_asset(raw_name, attrs.get("FileMd5", ""), wtag, location)
+            declared = attrs.get("FileMd5", "") or (files[0][2] if files else "")
+            logical = (self.register_asset(raw_name, declared, wtag, location)
                        if raw_name else "")
             if not logical:
                 self.missing_refs.append(f"{location}: 图片控件未在 __FileList__ 中引用素材")
             _add_scalar(node, "String", "mImagePath", logical)
         elif wtag == "Video":
             raw_name = files[0][0] if files else attrs.get("FileMd5", "")
-            logical = (self.register_asset(raw_name, attrs.get("FileMd5", ""), wtag, location)
+            declared = attrs.get("FileMd5", "") or (files[0][2] if files else "")
+            logical = (self.register_asset(raw_name, declared, wtag, location)
                        if raw_name else "")
             if not logical:
                 self.missing_refs.append(f"{location}: 视频控件未在 __FileList__ 中引用素材")
@@ -376,10 +381,10 @@ class _BooConverter:
 
         # 非时钟控件：<List Name="__FileList__"> 转入 mFile_*（Text 炫彩/背景素材靠它引用）
         if wtag != "Clock":
-            for index, (fname, _key) in enumerate(files):
+            for index, (fname, _key, fmd5) in enumerate(files):
                 if not fname:
                     continue
-                logical = self.register_asset(fname, "", wtag, location)
+                logical = self.register_asset(fname, fmd5, wtag, location)
                 _add_scalar(node, "String", f"mFile_{index}", logical)
 
         effect = _effect_node(attrs)
@@ -419,10 +424,10 @@ class _BooConverter:
         if clock_type != "2":
             return
         parts: Dict[str, str] = {}
-        for fname, key in _file_items(el):
+        for fname, key, fmd5 in _file_items(el):
             field = _CLOCK_PICTURE_KEYS.get((key or "").strip().lower())
             if field and fname:
-                parts[field] = self.register_asset(fname, "", "Image", location)
+                parts[field] = self.register_asset(fname, fmd5, "Image", location)
         for field, logical_name in _CLOCK_INHERENT_PICTURE.items():
             if field not in parts:
                 parts[field] = self.register_asset(logical_name, "", "Image", location)
@@ -547,6 +552,43 @@ class _BooConverter:
                 name=name, local_path=local, md5=asset.md5, size=asset.size))
         return all_assets, resolved, missing, mismatches
 
+    def resolve_package_assets(self, asset_info) -> Tuple[List[BooAsset], List[BooResolvedFile],
+                                                          List[str], List[str]]:
+        """按节目包成员表校验素材（不访问本地文件系统）。
+
+        ``asset_info(name, declared_md5)`` 返回 ``(包内成员名, 大小, 实际 md5)``；
+        素材不在包内时返回 ``None``。
+        """
+        all_assets: List[BooAsset] = []
+        resolved: List[BooResolvedFile] = []
+        missing: List[str] = []
+        mismatches: List[str] = []
+        for name in self.asset_order:
+            asset = self.assets[name]
+            all_assets.append(asset)
+            found = asset_info(name, asset.declared_md5)
+            if not found:
+                missing.append(f"{name}（boo 引用路径: {asset.origin_path or '空'}）")
+                continue
+            package_name, size, actual_md5 = found
+            asset.exists = True
+            asset.size = size
+            asset.md5 = actual_md5
+            asset.package_path = package_name
+            expected = (asset.declared_md5 or "").strip().lower()
+            if not expected:
+                stem = posixpath.splitext(name)[0].lower()
+                if len(stem) == 32 and all(ch in "0123456789abcdef" for ch in stem):
+                    expected = stem
+                    asset.declared_md5 = expected
+            if expected and expected != actual_md5:
+                mismatches.append(
+                    f"{name} md5 与 boo 清单不一致：清单 {expected}，包内 {actual_md5}"
+                    f"（{package_name}）")
+            resolved.append(BooResolvedFile(
+                name=name, local_path="", md5=actual_md5, size=size))
+        return all_assets, resolved, missing, mismatches
+
     def file_infos(self, all_assets: List[BooAsset]) -> List[Dict[str, str]]:
         infos: List[Dict[str, str]] = []
         for asset in all_assets:
@@ -573,6 +615,8 @@ def _enrich_info_assets(info: PackageInfo, assets: List[BooAsset]) -> None:
         if asset is not None:
             ref.logical_name = asset.name
             ref.md5 = asset.md5 or asset.declared_md5
+            ref.declared_md5 = asset.declared_md5
+            ref.package_path = asset.package_path
             ref.local_path = asset.local_path or asset.origin_path
             ref.in_package = asset.exists
             ref.size_bytes = asset.size if asset.exists else None
@@ -589,14 +633,21 @@ def _enrich_info_assets(info: PackageInfo, assets: List[BooAsset]) -> None:
             in_package=asset.exists,
             size_bytes=asset.size if asset.exists else None,
             md5=asset.md5 or asset.declared_md5,
+            declared_md5=asset.declared_md5,
             local_path=asset.local_path or asset.origin_path,
             logical_name=asset.name,
+            package_path=asset.package_path,
         ))
     info.assets = seen
 
 
-def load_boo(path: str, source_device: str = "") -> BooProgram:
+def load_boo(path: str, source_device: str = "", *,
+             package_asset_info: Optional[Callable[[str, str], Optional[Tuple[str, int, str]]]] = None
+             ) -> BooProgram:
     """解析 .boo 文件 → 中间 PlayTask XML 树 → 协议 PlayTask JSON + 素材校验结果。
+
+    ``package_asset_info`` 非空时按节目包成员表校验素材（Linux 节目包解析），
+    为空时保持原行为按 boo 引用的本地路径校验。
 
     Raises:
         BooProgramError: 文件不存在 / 非法 XML / 根节点不是 HD_Controller_Plugin。
@@ -623,7 +674,11 @@ def load_boo(path: str, source_device: str = "") -> BooProgram:
 
     converter = _BooConverter(path)
     task_root = converter.build_root(root_el)
-    all_assets, resolved, missing, mismatches = converter.resolve_assets()
+    if package_asset_info is not None:
+        all_assets, resolved, missing, mismatches = converter.resolve_package_assets(
+            package_asset_info)
+    else:
+        all_assets, resolved, missing, mismatches = converter.resolve_assets()
     file_infos = converter.file_infos(all_assets)
     xml_text = ElementTree.tostring(task_root, encoding="unicode")
 
@@ -647,6 +702,7 @@ def load_boo(path: str, source_device: str = "") -> BooProgram:
         warnings=list(warnings),
         program_xml_text=xml_text,
         source_kind="boo",
+        device_model=_attr_map(root_el).get("DeviceModel", "").strip(),
     )
     _enrich_info_assets(info, all_assets)
 
@@ -664,8 +720,13 @@ def load_boo(path: str, source_device: str = "") -> BooProgram:
     if converter.conflicts:
         all_warnings.extend(converter.conflicts)
     if missing:
-        all_warnings.append(
-            f"{len(missing)} 个素材在本地不存在（boo 引用的是制作机绝对路径）: " + "；".join(missing[:5]))
+        if package_asset_info is not None:
+            all_warnings.append(
+                f"{len(missing)} 个素材在包内不存在: " + "；".join(missing[:5]))
+        else:
+            all_warnings.append(
+                f"{len(missing)} 个素材在本地不存在（boo 引用的是制作机绝对路径）: "
+                + "；".join(missing[:5]))
     all_warnings.extend(mismatches)
     all_warnings.extend(converted_missing)
     info.warnings = all_warnings

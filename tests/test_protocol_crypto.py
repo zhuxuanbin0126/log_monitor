@@ -16,6 +16,7 @@ from service.protocol.command_query import (
     ENCRYPTED_METHODS, ExecResult, build_exec_message, exec_command,
     extract_exec_result, line_count_from_output, message_needs_encryption,
 )
+from service.protocol.set_query import build_development_message
 from service.protocol.crypto import (
     AES_IV, BLOCK_SIZE, KEY_PREFIX, decrypt_aes, derive_key, encrypt_aes,
     pkcs7_pad, pkcs7_unpad, to_hex,
@@ -110,10 +111,14 @@ def test_build_exec_message_shape():
     assert params["start"] == "su"
 
 
-def test_message_needs_encryption_only_for_command_module():
+def test_message_needs_encryption_scope():
     assert message_needs_encryption(build_exec_message("ls")) is True
     assert ENCRYPTED_METHODS == frozenset({"exec", "SetDeviceID"})
-    # 非 Command 模块即使方法名巧合也不加密
+    # Set Development 优先走加密通道（老固件由 set_query 回退明文）
+    assert message_needs_encryption(build_development_message("tcp")) is True
+    assert message_needs_encryption(
+        {"module": "Set", "tag": "Time", "ask": {"Time": {}}}) is False
+    # 非 Command/Set 模块即使方法名巧合也不加密
     assert message_needs_encryption(
         {"module": "Get", "ask": {"method": "exec"}}) is False
     assert message_needs_encryption(None) is False

@@ -1,47 +1,173 @@
 import time
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QTimer, QThread, Signal
 from PySide6.QtWidgets import (QApplication, QMessageBox, QDialog, QWidget,
                               QVBoxLayout, QHBoxLayout, QLabel, QLineEdit,
                               QPushButton, QGroupBox, QGridLayout, QFileDialog,
-                              QScrollArea, QMenuBar)
+                              QScrollArea)
 from datetime import datetime
 import os
-import re
 
 from .base_window import BaseWindow
-from .control_panel import ControlPanel
+from .control_panel import (
+    CAP_CLEAR_HISTORY, CAP_COUNT_INIT, CAP_EXPORT_PROGRAM, CAP_SCREENSHOT,
+    CAP_SEND_PROGRAM, CAP_START_COUNT, ControlPanel, is_screenshot_supported,
+)
 from .device_list_view import DeviceListView
 from .device_refresh_controller import DeviceRefreshController
 from .error_log_manager import ErrorLogManager
-from .excel_exporter import ExcelExporter
+from .excel_exporter import ExcelExporter, build_query_result_filename
 from .format_utils import format_duration
 from .query_result_presenter import QueryResultPresenter
 from .result_display_view import ResultDisplayView
 from .monitor_thread import MonitorThread
 from .serial_query_manager import SerialQueryManager
-from .workers.adb_enable_worker import EnableAdbWorker
+from .workers.adb_enable_worker import AdbControlWorker
 from .workers.background_discovery_worker import BackgroundDiscovery
 from .workers.clear_history_worker import ClearHistoryWorker
+from .workers.monitor_first_check_worker import MonitorFirstCheckWorker
 from .workers.program_export_worker import ProgramExportWorker
 from .workers.protocol_program_worker import ProtocolProbeWorker, ProtocolProgramWorker
+from .workers.ssh_status_worker import SshStatusWorker
 from .workers.update_check_worker import UpdateCheckWorker
 
+from business.device_monitor_service import build_monitor_summary
+from device_config import get_init_config, get_upgrade_config
 from service.tool_service import ToolService
-from service.device_utils import is_android_device
+from service.device_utils import (
+    device_filter_reason, is_android_device, is_supported_device,
+)
 from service.file_service import FileService
 from service.logging_service import get_logger
 from service.protocol import get_protocol_query_service
 from service.task_control import GLOBAL_TASK
 from config import (
-    get_base_dir, supported_dev_types, tool_path, program_path,
+    get_base_dir, tool_path, program_path,
     BACKGROUND_DISCOVERY_ENABLED, PROGRAM_EXPORT_DIR, DEFAULT_SCREENSHOT_PATH,
+    EXCEL_DIR, QUERY_MAX_WORKERS,
 )
 from .dialogs import (
-    ClearHistoryDialog, CountInitConfirmDialog, ProgramParseDialog,
+    ClearHistoryDialog, CommManagerDialog, CountInitConfirmDialog, ProgramParseDialog,
     ScreenshotPreviewDialog, UpgradeConfirmDialog,
+)
+from service.comm_settings import (
+    CommSettings, apply_runtime_flags, current_settings, is_channel_enabled,
+    load_comm_settings, save_comm_settings, set_current_settings,
 )
 
 logger = get_logger(__name__)
+
+
+class SshControlWorker(QThread):
+    """逐台批量开/关 SSH：按设备类型分流到各自协议。
+
+    - Android：MagicPlayer ``Set Development{sshEnable,sshTimer}``（TCP 10001），
+      加密优先、失败明文重试一次（由 :func:`service.protocol.set_query.set_ssh` 实现）；
+    - Linux 常规系列：SDK 1.0 ``SetSshEnable``（TCP 9527，AES 受保护通道）。
+    """
+
+    progress_signal = Signal(str)
+    device_done = Signal(str, bool, str)   # device_id, 是否成功, 说明
+    finished_signal = Signal(int, int)     # 成功数, 总数
+
+    def __init__(self, devices, action="enable", timer_ms=0, parent=None):
+        super().__init__(parent)
+        if action not in ("enable", "disable"):
+            raise ValueError(f"非法 action: {action!r}")
+        self._devices = list(devices)
+        self.action = action
+        self._timer_ms = int(timer_ms)
+        self._should_stop = False
+
+    def stop(self) -> None:
+        """请求停止（协作式，当前设备处理完即退出）。"""
+        self._should_stop = True
+
+    @property
+    def was_stopped(self) -> bool:
+        """是否因「中断任务」提前退出。"""
+        return self._should_stop
+
+    def run(self) -> None:
+        from service import ssh_service
+        from service.device_utils import is_android_device
+
+        ok_count = 0
+        total = len(self._devices)
+        verb = "开启" if self.action == "enable" else "关闭"
+        for device_id, ip in self._devices:
+            if self._should_stop:
+                break
+            self.progress_signal.emit(f"正在{verb} {device_id} ({ip}) 的 SSH ...")
+            try:
+                if is_android_device(device_id):
+                    from service.protocol.set_query import set_ssh
+                    if self.action == "enable":
+                        ok, message = set_ssh(ip, True, self._timer_ms)
+                    else:
+                        ok, message = set_ssh(ip, False, None)
+                    message = f"{message}（Android MagicPlayer TCP 10001）"
+                elif self.action == "enable":
+                    ok, message = ssh_service.set_linux_ssh(
+                        ip, True, self._timer_ms, device_id=device_id)
+                else:
+                    ok, message = ssh_service.set_linux_ssh(
+                        ip, False, 0, device_id=device_id)
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning("设备 %s 协议%s SSH 异常: %s", device_id, verb, exc)
+                ok, message = False, f"协议异常: {exc}"
+            if ok:
+                ok_count += 1
+            self.device_done.emit(device_id, ok, message)
+        self.finished_signal.emit(ok_count, total)
+
+
+def check_ssh_toggle_eligibility(device_infos, settings=None):
+    """选中设备能否批量开关 SSH（按设备类型分别判断；支持 Android+Linux 混合）。
+
+    - Android：10001 MagicPlayer ``Set Development{sshEnable,sshTimer}``；
+    - Linux 常规系列：9527 SDK1.0 ``SetSshEnable``；
+    - Q910：仅支持 SSH、未声明 9527 能力 → 禁用并提示人工操作；
+    - 对应协议通道在「通信管理」中关闭 / IP 未就绪 / 未知型号 → 禁用并给出原因。
+    """
+    devices = list(device_infos or [])
+    if not devices:
+        return False, "请先勾选 Android 或 Linux 常规系列设备"
+    import config as app_config
+    if not getattr(app_config, "USE_PROTOCOL_QUERY", True):
+        return False, "协议通道未启用（USE_PROTOCOL_QUERY=False），无法远程开关 SSH"
+    from service import ssh_service
+    from service.device_utils import is_android_device
+
+    comm = settings or current_settings()
+    unsupported = []
+    missing_ip = []
+    for info in devices:
+        device_id = str(info.get('id', '') or '')
+        dev_type = device_id.split('-')[0] if '-' in device_id else device_id
+        if dev_type == "Q910":
+            unsupported.append(
+                f"{device_id}（Q910 仅支持 SSH，未声明 9527 消息协议能力，请人工操作）")
+            continue
+        if is_android_device(device_id):
+            if not is_channel_enabled(device_id, comm):
+                unsupported.append(
+                    f"{device_id}（通信管理中已关闭 10001（Android 设备）监听）")
+                continue
+        elif ssh_service.is_linux_device(device_id):
+            if not is_channel_enabled(device_id, comm):
+                unsupported.append(
+                    f"{device_id}（通信管理中已关闭 9527（Linux 设备）监听）")
+                continue
+        else:
+            unsupported.append(f"{device_id}（未知设备类型，无法远程开关 SSH）")
+            continue
+        if not info.get('ip'):
+            missing_ip.append(device_id)
+    if unsupported:
+        return False, "以下设备不支持远程开关 SSH：" + "；".join(unsupported)
+    if missing_ip:
+        return False, "设备 IP 未就绪: " + ", ".join(missing_ip)
+    return True, ""
 
 
 class MainWindow(BaseWindow):
@@ -53,6 +179,9 @@ class MainWindow(BaseWindow):
         # 初始化变量
         self.devices = None
         self.monitor_thread = None
+        self.monitor_check_worker = None
+        self._monitor_check_params = None
+        self._closing = False
         self.serial_manager = None
         self.switch_log_file = None
         self.query_count = [0]
@@ -62,12 +191,27 @@ class MainWindow(BaseWindow):
         self.query_presenter = QueryResultPresenter(self.log, self.format_time_to_minute)
         self.refresh_controller = DeviceRefreshController(self)
         self.enable_adb_worker = None
-        self.background_discovery = BackgroundDiscovery(self)
+        self.enable_ssh_worker = None
+        # 通信管理设置：启动即加载并应用（持久化在 output/comm_settings.json）
+        self.comm_settings = load_comm_settings()
+        set_current_settings(self.comm_settings)
+        apply_runtime_flags(self.comm_settings)
+        self._manual_find_enabled = self.comm_settings.manual_find_enabled
+        self._manual_targets = self.comm_settings.manual_targets
+        self.background_discovery = BackgroundDiscovery(
+            self, interval_ms=int(self.comm_settings.heartbeat_interval_seconds * 1000))
+        self._ssh_status_worker = None
+        self._ssh_status_pending = False
+        self._ssh_status_token = 0
+        self._ssh_status_timer = QTimer(self)
+        self._ssh_status_timer.setSingleShot(True)
+        self._ssh_status_timer.timeout.connect(self._start_ssh_status_readback)
         self.clear_history_worker = None
         self.program_export_worker = None
         self.protocol_program_worker = None
         self._protocol_probe_workers = set()
         self._protocol_probe_token = 0
+        self._linux_protocol_cache = {}
         self._protocol_send_total = 0
         self._protocol_send_done = 0
         self._protocol_send_ok = 0
@@ -82,8 +226,13 @@ class MainWindow(BaseWindow):
         self.failed_devices = []
         self.not_applicable_devices = []
         self.current_query_type = None
+        self._query_results = {}
+        """最近一次「查询全部信息」的逐台结构化结果缓存：device_id -> 条目"""
+        self._query_meta = {}
+        """本轮查询设备的 IP / 系统类型，用于给结果条目补齐展示字段"""
         self.getdevice_num = 0
         self._discovered_count = 0
+        self._filtered_devices = []
         self._task_started_at = None
         self._task_started_wall = None
         self._monitor_started_at = None
@@ -104,8 +253,9 @@ class MainWindow(BaseWindow):
         # 上次未完成的任务（含程序被关闭/意外退出）：启动即点亮「继续未完成」
         self._restore_pending_task()
 
-        # 启动后按配置延迟检查在线更新（失败静默降级，不阻塞启动）
-        QTimer.singleShot(3000, self._start_startup_update_check)
+        # 设备重启后（程序启动）自动检测更新：按配置延迟触发；失败静默、不阻塞主流程；
+        # 已下载的更新由 main.py 在下次启动最早处自动应用。
+        self._start_startup_update_check()
 
         # self.refresh_device_list()
 
@@ -120,15 +270,8 @@ class MainWindow(BaseWindow):
         # 创建结果显示视图
         self.result_display_view = ResultDisplayView()
         
-        # 添加「帮助 → 检查更新」菜单（在线/增量更新入口）
-        menu_bar = QMenuBar(self)
-        self.setMenuBar(menu_bar)
-        help_menu = menu_bar.addMenu("帮助")
-        update_action = help_menu.addAction("检查更新...")
-        update_action.triggered.connect(self.check_for_updates)
-
-        # 添加控制面板到主布局
-        self.main_layout.addWidget(self.control_panel)
+        # 添加控制面板到主布局（高度随内容，剩余纵向空间由分割器/设备列表占用）
+        self.main_layout.addWidget(self.control_panel, 0)
         
         # 添加设备列表和结果显示到分割器
         self.add_widget_to_splitter(self.device_list_view)
@@ -139,6 +282,9 @@ class MainWindow(BaseWindow):
         # 控制面板信号连接
         self.control_panel.refresh_button.clicked.connect(self.refresh_device_list)
         self.control_panel.enable_adb_clicked.connect(self.enable_adb_for_selected)
+        self.control_panel.disable_adb_clicked.connect(self.disable_adb_for_selected)
+        self.control_panel.enable_ssh_clicked.connect(self.enable_ssh_for_selected)
+        self.control_panel.disable_ssh_clicked.connect(self.disable_ssh_for_selected)
         self.control_panel.clear_history_clicked.connect(self.clear_history_data)
         self.control_panel.stop_task_clicked.connect(self.interrupt_tasks)
         self.control_panel.resume_task_clicked.connect(self.resume_last_task)
@@ -148,13 +294,19 @@ class MainWindow(BaseWindow):
         self.control_panel.stop_monitor_button.clicked.connect(self.stop_monitor)
         # 添加查询信号连接
         self.control_panel.query_selected_clicked.connect(self.query_selected)
+        self.control_panel.export_query_results_clicked.connect(self.export_query_results)
         self.control_panel.export_program_clicked.connect(self.export_program)
         self.control_panel.preview_screenshot_clicked.connect(self.preview_screenshot)
         self.control_panel.protocol_program_clicked.connect(self.protocol_send_program)
+        self.control_panel.comm_manage_clicked.connect(self.open_comm_manager)
+        self.control_panel.status_message.connect(self.on_control_status_message)
         
         # 设备列表信号连接
         self.device_list_view.device_selected.connect(self.on_device_selected)
         self.device_list_view.device_list_updated.connect(self.on_device_list_updated)
+        ssh_column_check = self.device_list_view.column_checkboxes.get(11)
+        if ssh_column_check is not None:
+            ssh_column_check.checkStateChanged.connect(self._on_ssh_column_toggled)
         
         # 结果显示信号连接
         self.result_display_view.clear_log_clicked.connect(self.on_clear_log)
@@ -248,183 +400,72 @@ class MainWindow(BaseWindow):
         # 重新刷新设备列表
         self.refresh_device_list()
     
-    def _check_devices_first_time(self, selected_devices, monitor_service,
-                                   monitor_time, monitor_boot, monitor_start_count,
-                                   capture_screenshot, screenshot_path):
-        """首次检查选中设备：逐台检测在线状态、截图，收集失败列表"""
-        first_time_data = {}
-        online_count = 0
-        offline_count = 0
-        error_count = 0
-        screenshot_failed_devices = []
-        time_failed_devices = []
-        boot_failed_devices = []
-        start_count_failed_devices = []
+    def on_monitor_check_progress(self, done, total):
+        """首次检查进度：状态栏 + 控制面板刷新状态同步更新。"""
+        if self._closing:
+            return
+        worker = self.monitor_check_worker
+        if worker is not None and worker.was_stopped:
+            self._set_task_status(
+                f"任务：首次检查 正在中断… 已完成 {done}/{total}", is_warning=True)
+        else:
+            self._set_task_status(f"任务：首次检查 {done}/{total}")
+        self.control_panel.update_refresh_status(f"首次检查 {done}/{total}")
 
-        for device_info in selected_devices:
-            device_id = device_info['id']
-            ip = device_info['ip']
-            password = device_info['password']
+    def _finish_first_check_ui(self, checked, total, interrupted=False):
+        """首次检查未进入正式监控时恢复按钮与任务状态。"""
+        self.control_panel.set_first_check_running(False)
+        state = "已中断" if interrupted else "完成"
+        self.control_panel.update_refresh_status(f"首次检查{state} {checked}/{total}")
+        self.control_panel.set_task_running(self._other_tasks_running())
+        if not self._any_task_running():
+            self._set_task_status("任务：空闲")
 
-            try:
-                errors = monitor_service.check_device_status(
-                    device_id, ip, password,
-                    monitor_time=monitor_time,
-                    monitor_boot=monitor_boot,
-                    monitor_start_count=monitor_start_count
-                )
+    def on_monitor_check_finished(self, result):
+        """首次检查结束（或中断）：按已完成设备出原摘要，确认后启动正式监控。"""
+        worker, self.monitor_check_worker = self.monitor_check_worker, None
+        if worker is not None:
+            worker.deleteLater()
+        params, self._monitor_check_params = self._monitor_check_params, None
+        if self._closing:
+            return
+        result = result if isinstance(result, dict) else {}
+        total = int(result.get('total') or 0)
+        processed_devices = list(result.get('devices') or [])
+        checked = len(processed_devices)
+        stopped = bool(result.get('stopped', bool(worker is not None and worker.was_stopped)))
 
-                if device_id in monitor_service.device_data:
-                    first_time_data[device_id] = monitor_service.device_data[device_id].copy()
-                    device_data = monitor_service.device_data[device_id]
+        if stopped:
+            self.log(f"首次检查已中断：完成 {checked}/{total} 台，已完成设备的检查结果保留",
+                     is_warning=True, stamp=True)
+        else:
+            self.log(f"首次检查完成：{checked}/{total} 台", stamp=True)
 
-                    if monitor_time and ('initial_card_time' not in device_data or device_data.get('initial_card_time') == 'N/A'):
-                        time_failed_devices.append(device_id)
-                        self.log(f"设备 {device_id} ({ip}) 设备时间获取失败")
-
-                    if monitor_boot and ('initial_boot_time' not in device_data or device_data.get('initial_boot_time') == 'N/A'):
-                        boot_failed_devices.append(device_id)
-                        self.log(f"设备 {device_id} ({ip}) 启动时间获取失败")
-
-                    if monitor_start_count and ('initial_start_count' not in device_data or device_data.get('initial_start_count') == 'N/A'):
-                        start_count_failed_devices.append(device_id)
-                        self.log(f"设备 {device_id} ({ip}) 启动次数获取失败")
-
-                if errors:
-                    error_count += 1
-                    self.log(f"设备 {device_id} ({ip}) 存在错误: {len(errors)} 个")
-                else:
-                    online_count += 1
-                    time_diff = monitor_service.device_data.get(device_id, {}).get('initial_time_diff', 0)
-                    if abs(time_diff) > 3:
-                        self.log(f"设备 {device_id} ({ip}) 在线，但存在时间异常，时间差: {time_diff}s")
-                    else:
-                        self.log(f"设备 {device_id} ({ip}) 在线，状态正常")
-
-                if capture_screenshot:
-                    try:
-                        screenshot_result = monitor_service.capture_screenshot(
-                            device_id, ip, password, "Android", screenshot_path
-                        )
-                        if screenshot_result.success:
-                            self.log(f"设备 {device_id} ({ip}) 截图成功: {screenshot_result.data}")
-                        else:
-                            screenshot_failed_devices.append(device_id)
-                            self.log(f"设备 {device_id} ({ip}) 截图失败: {screenshot_result.error}")
-                    except Exception as e:
-                        screenshot_failed_devices.append(device_id)
-                        self.log(f"设备 {device_id} ({ip}) 截图时出错: {str(e)}")
-            except Exception as e:
-                offline_count += 1
-                self.log(f"设备 {device_id} ({ip}) 离线或无法连接: {str(e)}")
-
-        return (first_time_data, online_count, offline_count, error_count,
-                time_failed_devices, boot_failed_devices,
-                start_count_failed_devices, screenshot_failed_devices)
-
-    @staticmethod
-    def _build_monitor_summary(selected_devices, online_count, offline_count,
-                                error_count, first_time_data, dev_type,
-                                delay_time, monitor_time, monitor_boot,
-                                monitor_start_count, capture_screenshot,
-                                time_failed_devices, boot_failed_devices,
-                                start_count_failed_devices, screenshot_failed_devices):
-        """构建首次检测的监控摘要文本"""
-        time_error_count = 0
-        time_error_devices = []
-        time_error_details = []
-        for device_id, data in first_time_data.items():
-            time_diff = data.get('initial_time_diff', 0)
-            if abs(time_diff) > 3:
-                time_error_count += 1
-                time_error_devices.append(device_id)
-                time_error_details.append(f"{device_id} ({time_diff}秒)")
-
-        items = []
-        if monitor_time:
-            items.append('设备时间')
-        if monitor_boot:
-            items.append('启动时间')
-        if monitor_start_count:
-            items.append('启动次数')
-        if capture_screenshot:
-            items.append('截图')
-
-        summary = "监控摘要:\n"
-        summary += f"总设备数: {len(selected_devices)}\n"
-        summary += f"在线设备数: {online_count}\n"
-        summary += f"离线设备数: {offline_count}\n"
-        summary += f"存在错误的设备数: {error_count}\n"
-        summary += f"存在时间异常的设备数: {time_error_count}\n"
-        summary += f"监控类型: {dev_type}\n"
-        summary += f"查询间隔: {delay_time}秒\n"
-        summary += f"监控项目: {'、'.join(items)}\n"
-
-        if time_error_devices:
-            summary += f"时间异常设备: {', '.join(time_error_details)}\n"
-            summary += "时间异常处理: 以当前时间差为基准，后续监控只关注日均偏差是否大于±3s\n"
-
-        if time_failed_devices:
-            summary += f"设备时间获取失败设备: {', '.join(time_failed_devices)}\n"
-            summary += "设备时间获取失败处理: 后续监控将不对这些设备进行设备时间检测\n"
-
-        if boot_failed_devices:
-            summary += f"启动时间获取失败设备: {', '.join(boot_failed_devices)}\n"
-            summary += "启动时间获取失败处理: 后续监控将不对这些设备进行启动时间检测\n"
-
-        if start_count_failed_devices:
-            summary += f"启动次数获取失败设备: {', '.join(start_count_failed_devices)}\n"
-            summary += "启动次数获取失败处理: 后续监控将不对这些设备进行启动次数检测\n"
-
-        if screenshot_failed_devices:
-            summary += f"截图失败设备: {', '.join(screenshot_failed_devices)}\n"
-            summary += "截图失败处理: 后续监控将不对这些设备进行截图操作\n"
-
-        return summary
-
-    def start_monitor(self, delay_time, monitor_time, monitor_boot, monitor_start_count,
-                       capture_screenshot=False, screenshot_path="./screenshot"):
-        """开始监控"""
-        if len(self.device_list_view.get_devices()) == 0:
-            self.log("请先刷新设备列表")
+        if not processed_devices or not params:
+            self.log("首次检查没有可用的检查结果，已结束", is_warning=True)
+            self._finish_first_check_ui(checked, total, interrupted=stopped)
             return
 
-        selected_devices = self.device_list_view.get_selected_devices_info()
-        if not selected_devices:
-            self.log("请先选择要监控的设备")
-            return
-
-        if self.monitor_thread and self.monitor_thread.isRunning():
-            self.log("监控已经在运行中")
-            return
-
-        # 第一次获取设备信息，检测设备在线情况和可执行性
-        self.log("开始第一次获取设备信息，检测设备在线情况...")
-
-        from business.device_monitor_service import DeviceMonitorService
-        monitor_service = DeviceMonitorService(self.dev_type)
-
-        (first_time_data, online_count, offline_count, error_count,
-         time_failed_devices, boot_failed_devices,
-         start_count_failed_devices, screenshot_failed_devices
-         ) = self._check_devices_first_time(
-            selected_devices, monitor_service,
-            monitor_time, monitor_boot, monitor_start_count,
-            capture_screenshot, screenshot_path
-        )
-
-        # 生成监控摘要
-        summary = self._build_monitor_summary(
-            selected_devices, online_count, offline_count, error_count,
-            first_time_data, self.dev_type, delay_time,
-            monitor_time, monitor_boot, monitor_start_count,
-            capture_screenshot,
-            time_failed_devices, boot_failed_devices,
-            start_count_failed_devices, screenshot_failed_devices
+        summary = build_monitor_summary(
+            processed_devices,
+            result.get('online_count', 0),
+            result.get('offline_count', 0),
+            result.get('error_count', 0),
+            result.get('first_time_data', {}),
+            self.dev_type,
+            params['delay_time'],
+            params['monitor_time'],
+            params['monitor_boot'],
+            params['monitor_start_count'],
+            params['capture_screenshot'],
+            result.get('time_failed_devices', []),
+            result.get('boot_failed_devices', []),
+            result.get('start_count_failed_devices', []),
+            result.get('screenshot_failed_devices', []),
         )
         self.log(summary)
 
-        # 弹窗确认
+        # 弹窗确认（与改造前同一文案/默认按钮）
         reply = QMessageBox.question(
             self, "监控确认",
             f"{summary}\n\n是否开始正式监控？",
@@ -433,18 +474,67 @@ class MainWindow(BaseWindow):
         )
         if reply == QMessageBox.StandardButton.No:
             self.log("监控已取消")
+            self._finish_first_check_ui(checked, total, interrupted=stopped)
             return
 
         # 开始正式监控
         self.log("开始正式监控任务...")
         # 监控运行期间不需要后台心跳（避免与监控取数竞争）
         self.background_discovery.stop()
-        self._launch_monitor(delay_time, monitor_time, monitor_boot,
-                              monitor_start_count, capture_screenshot,
-                              screenshot_path, selected_devices,
-                              first_time_data, screenshot_failed_devices,
-                              time_failed_devices, boot_failed_devices,
-                              start_count_failed_devices)
+        self._launch_monitor(
+            params['delay_time'], params['monitor_time'], params['monitor_boot'],
+            params['monitor_start_count'], params['capture_screenshot'],
+            params['screenshot_path'], processed_devices,
+            result.get('first_time_data', {}),
+            result.get('screenshot_failed_devices', []),
+            result.get('time_failed_devices', []),
+            result.get('boot_failed_devices', []),
+            result.get('start_count_failed_devices', []))
+
+    def start_monitor(self, delay_time, monitor_time, monitor_boot, monitor_start_count,
+                       capture_screenshot=False, screenshot_path="./screenshot"):
+        """开始监控：校验后在后台线程并发做首次检查，立即返回不阻塞 GUI。"""
+        if len(self.device_list_view.get_devices()) == 0:
+            self.log("请先刷新设备列表")
+            return
+
+        selected_devices = [dict(info) for info in
+                            self.device_list_view.get_selected_devices_info()]
+        if not selected_devices:
+            self.log("请先选择要监控的设备")
+            return
+
+        if self.monitor_thread and self.monitor_thread.isRunning():
+            self.log("监控已经在运行中")
+            return
+        if self.monitor_check_worker and self.monitor_check_worker.isRunning():
+            self.log("首次检查正在进行中，请等待或点击「中断任务」")
+            return
+
+        total = len(selected_devices)
+        self._monitor_check_params = {
+            'delay_time': delay_time,
+            'monitor_time': monitor_time,
+            'monitor_boot': monitor_boot,
+            'monitor_start_count': monitor_start_count,
+            'capture_screenshot': capture_screenshot,
+            'screenshot_path': screenshot_path,
+        }
+        # 第一次获取设备信息，检测设备在线情况和可执行性
+        self.log("开始第一次获取设备信息，检测设备在线情况...")
+        self.log(f"首次检查 {total} 台设备（并发上限 {min(total, QUERY_MAX_WORKERS)}）...")
+        self.control_panel.set_first_check_running(True)
+        self.control_panel.set_task_running(True)
+        self._set_task_status(f"任务：首次检查 0/{total}")
+        self.control_panel.update_refresh_status(f"首次检查 0/{total}")
+
+        self.monitor_check_worker = MonitorFirstCheckWorker(
+            selected_devices, self.dev_type, monitor_time, monitor_boot,
+            monitor_start_count, capture_screenshot, screenshot_path, self)
+        self.monitor_check_worker.progress_signal.connect(self.on_monitor_check_progress)
+        self.monitor_check_worker.log_signal.connect(self.log)
+        self.monitor_check_worker.finished_signal.connect(self.on_monitor_check_finished)
+        self.monitor_check_worker.start()
 
     def _launch_monitor(self, delay_time, monitor_time, monitor_boot,
                          monitor_start_count, capture_screenshot,
@@ -531,6 +621,7 @@ class MainWindow(BaseWindow):
             # 无论如何都要确保按钮状态正确
             self.control_panel.set_monitor_status(False)
             self.monitor_thread = None
+            self.control_panel.set_task_running(self._any_task_running())
 
         # 监控停止后恢复后台心跳找卡（监控未运行期间保持设备上下线感知）
         self._sync_background_discovery()
@@ -649,7 +740,8 @@ class MainWindow(BaseWindow):
                 if device_id in current_selected:
                     new_selected.add(device_id)
             self.device_list_view.set_selected_devices(new_selected)
-    
+        self._refresh_device_capabilities()
+
     def query_selected(self, query_type, devices_override=None):
         """查询选中的设备。
 
@@ -673,6 +765,17 @@ class MainWindow(BaseWindow):
                         device_info.get('password', ''),
                         device_info.get('system_type', '')))
         
+        if query_type == "clean_switch" and devices_override is None:
+            reply = QMessageBox.question(
+                self, "清空开关机次数确认",
+                f"确定要清空选中 {len(devices_to_process)} 台设备的开关机次数吗？\n"
+                "此操作不可恢复。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                self.log("清空开关机次数操作已取消")
+                return
+
         # 如果存在任务管理器，停止它
         if self.serial_manager and self.serial_manager.isRunning():
             self.serial_manager.stop()
@@ -720,6 +823,13 @@ class MainWindow(BaseWindow):
             self.log(f"开关机初始化确认完成，使用自定义文件路径: {custom_file_paths}")
         
         if query_type == "upgrade_program":
+            non_android = [item[0] for item in devices_to_process
+                           if not is_android_device(item[0])]
+            if non_android:
+                self.log("旧「发送节目」仅支持 Android 设备（ADB 推包+解压+重启播放器）；"
+                         "Linux 设备请使用「协议发送节目」: " + ", ".join(non_android),
+                         is_error=True)
+                return
             selected_devices_info = self.device_list_view.get_selected_devices_info()
             # 第三个参数是「节目导出」根目录：对话框优先取其中已导出的节目包
             dialog = UpgradeConfirmDialog(
@@ -730,6 +840,18 @@ class MainWindow(BaseWindow):
             custom_file_paths = dialog.get_file_paths()
             self.log(f"发送节目确认完成，使用自定义文件路径: {custom_file_paths}")
         
+        if query_type == "all":
+            # 新的查询全部清空上一轮缓存；续跑（devices_override）保留已完成设备
+            if devices_override is None:
+                self._query_results = {}
+            self._query_meta = {
+                item[0]: {
+                    'ip': item[1] if len(item) > 1 else '',
+                    'system_type': item[3] if len(item) > 3 else '',
+                }
+                for item in devices_to_process
+            }
+
         # 使用任务管理器执行
         self.serial_manager = SerialQueryManager(
             devices_to_process, 
@@ -766,6 +888,10 @@ class MainWindow(BaseWindow):
         """接收 SerialQueryManager 的状态信号，更新 ADB 列或刷新设备信息"""
         if not device_id:
             return
+        if state.startswith("SSH:"):
+            message = state.split(":", 1)[1]
+            self.log(message, is_warning="已通过协议" not in message)
+            return
         if state == SerialQueryManager.STATE_OFFLINE:
             self.log(f"设备 {device_id} 当前离线/不可达，本轮已跳过"
                      f"（任务结束后会自动再试一次）", is_warning=True)
@@ -797,6 +923,9 @@ class MainWindow(BaseWindow):
         if query_count == self.getdevice_num:
             if self.switch_log_file:
                 self.switch_log_file.close()
+            if self.current_query_type == "all":
+                # 正常完成/中断/含离线跳过都在此处收尾：已完成设备（含续跑合并）落盘
+                self._export_cached_query_results()
             snapshot = GLOBAL_TASK.snapshot()
             remaining = snapshot.get('remaining') or []
             offline = list(getattr(self.serial_manager, 'offline_devices', []) or [])
@@ -870,9 +999,11 @@ class MainWindow(BaseWindow):
         """除串行查询外，其它耗时任务是否还在跑。"""
         return bool(
             (self.enable_adb_worker and self.enable_adb_worker.isRunning())
+            or (self.enable_ssh_worker and self.enable_ssh_worker.isRunning())
             or (self.clear_history_worker and self.clear_history_worker.isRunning())
             or (self.program_export_worker and self.program_export_worker.isRunning())
             or (self.protocol_program_worker and self.protocol_program_worker.isRunning())
+            or (self.monitor_check_worker and self.monitor_check_worker.isRunning())
             or (self.monitor_thread and self.monitor_thread.isRunning()))
 
     def _any_task_running(self):
@@ -912,8 +1043,8 @@ class MainWindow(BaseWindow):
         """中断**所有**正在执行的耗时任务（不关闭应用、不强杀线程）。
 
         覆盖：查询/截图/文件推送（任务管理器，走 ``GLOBAL_TASK``）、批量开启 ADB、
-        清理历史数据、监控。每个任务都在**安全边界**退出（两台设备之间 / 两个条目之间），
-        正在处理的当台当条正常收尾，因此各自的结果仍能正常汇总。
+        清理历史数据、监控首次检查、监控。每个任务都在**安全边界**退出（两台设备之间 /
+        两个条目之间），正在处理的当台当条正常收尾，因此各自的结果仍能正常汇总。
         """
         acted = []
         summary = GLOBAL_TASK.snapshot()
@@ -932,6 +1063,9 @@ class MainWindow(BaseWindow):
         if self.protocol_program_worker and self.protocol_program_worker.isRunning():
             self.protocol_program_worker.stop()
             acted.append("协议发送节目")
+        if self.monitor_check_worker and self.monitor_check_worker.isRunning():
+            self.monitor_check_worker.stop()
+            acted.append("首次检查")
         monitoring = bool(self.monitor_thread and self.monitor_thread.isRunning())
         if monitoring:
             acted.append("监控")
@@ -990,6 +1124,52 @@ class MainWindow(BaseWindow):
         fields = QueryResultPresenter.not_applicable_fields(results)
         if fields:
             self.not_applicable_devices.append((device_id, fields))
+        if self.current_query_type == "all":
+            self._cache_query_result(device_id, results)
+
+    def _cache_query_result(self, device_id, results):
+        """缓存单台「查询全部」结构化结果；同一设备重复查询直接覆盖。"""
+        meta = self._query_meta.get(device_id, {})
+        device_info = next(
+            (info for info in (self.device_list_view.get_devices() or [])
+             if isinstance(info, dict) and info.get('id') == device_id), {})
+        snapshot = {
+            key: dict(value) if isinstance(value, dict) else value
+            for key, value in (results or {}).items()
+        }
+        self._query_results[device_id] = {
+            'device_id': device_id,
+            'model': device_id.split('-')[0] if '-' in device_id else device_id,
+            'ip': meta.get('ip') or device_info.get('ip', ''),
+            'system_type': meta.get('system_type') or device_info.get('system_type', ''),
+            'results': snapshot,
+        }
+
+    def _export_cached_query_results(self, output_path=None):
+        """把缓存的「查询全部」结果落盘，返回文件路径（无结果/失败为空串）。"""
+        if not self._query_results:
+            self.log("没有可导出的查询结果", is_warning=True)
+            return ""
+        return self.excel_exporter.export_query_results(
+            "all", self.dev_type, self._query_results,
+            self.device_list_view.get_devices(),
+            self.format_time_to_minute, output_path=output_path)
+
+    def export_query_results(self):
+        """「导出查询结果」按钮：选择保存位置并导出缓存的「查询全部」结果。"""
+        if not self._query_results:
+            self.log("暂无可导出的查询结果（请先执行「查询全部信息」）", is_warning=True)
+            return
+        try:
+            os.makedirs(EXCEL_DIR, exist_ok=True)
+        except OSError:
+            pass
+        default_path = os.path.join(EXCEL_DIR, build_query_result_filename(self.dev_type))
+        target, _ = QFileDialog.getSaveFileName(
+            self, "导出查询结果", default_path, "Excel 文件 (*.xlsx)")
+        if not target:
+            return
+        self._export_cached_query_results(target)
     
     def on_query_error(self, device_id, error_msg):
         """处理查询错误"""
@@ -1046,9 +1226,114 @@ class MainWindow(BaseWindow):
         except Exception:
             return time_str
             
-    def on_device_selected(self, selected_devices):
-        """设备选择变化时的处理：刷新「协议发送节目」按钮可用性。"""
+    def on_control_status_message(self, message):
+        """能力禁用原因/可用提示同步到状态栏（任务进行中不覆盖任务状态）。"""
+        if self._closing or self._any_task_running():
+            return
+        self.statusBar().setStyleSheet("")
+        if message:
+            self.update_status_bar(message)
+        else:
+            self.update_status_bar("就绪")
+
+    @staticmethod
+    def _device_model(device_id):
+        """设备ID → 型号前缀。"""
+        return device_id.split('-')[0] if '-' in device_id else device_id
+
+    def _refresh_device_capabilities(self):
+        """按当前勾选设备统一刷新「能力→按钮」使能，并把禁用原因交给控制面板。"""
+        selected = self.device_list_view.get_selected_devices_info()
+        ids = [str(info.get('id', '')) for info in selected if info.get('id')]
+        if not ids:
+            for capability in (CAP_START_COUNT, CAP_SCREENSHOT, CAP_SEND_PROGRAM,
+                               CAP_EXPORT_PROGRAM, CAP_COUNT_INIT):
+                self.control_panel.set_capability_enabled(
+                    capability, False, "请先勾选设备")
+        else:
+            from service.ssh_service import is_linux_device
+            unsupported_start = []
+            for device_id in ids:
+                dev_type = self._device_model(device_id)
+                if is_android_device(device_id):
+                    continue
+                if is_linux_device(device_id) and dev_type != "Q910":
+                    continue
+                if dev_type == "Q910":
+                    unsupported_start.append(
+                        f"{device_id}（Q910 仅支持 SSH，未声明 9527 消息协议能力，无法自动开启 SSH，请人工操作）")
+                else:
+                    unsupported_start.append(f"{device_id}（未知设备类型）")
+            if unsupported_start:
+                self.control_panel.set_capability_enabled(
+                    CAP_START_COUNT, False,
+                    "播放器启动次数仅支持 Android 与 Linux 常规系列设备；当前不支持: "
+                    + "、".join(unsupported_start))
+            else:
+                self.control_panel.set_capability_enabled(CAP_START_COUNT, True)
+            non_android = [device_id for device_id in ids
+                           if not is_android_device(device_id)]
+
+            unsupported_shot = [device_id for device_id in ids
+                                if not is_screenshot_supported(device_id)]
+            if unsupported_shot:
+                self.control_panel.set_capability_enabled(
+                    CAP_SCREENSHOT, False,
+                    "仅部分 Android 机型支持截图（当前设备不支持: "
+                    + ", ".join(unsupported_shot) + "）")
+            elif not (getattr(self, 'comm_settings', None)
+                      or current_settings()).listen_android_10001:
+                self.control_panel.set_capability_enabled(
+                    CAP_SCREENSHOT, False,
+                    "通信管理中已关闭 10001（Android 设备）监听，无法协议截图")
+            else:
+                self.control_panel.set_capability_enabled(CAP_SCREENSHOT, True)
+
+            missing_upgrade = [
+                device_id for device_id in ids
+                if get_upgrade_config(self._device_model(device_id)) is None]
+            # 旧「发送节目」仅 Android 可用（ADB 推包+解压+重启播放器）；
+            # Linux 设备走「协议发送节目」（SDK1 协议），不再启用旧链路。
+            if non_android:
+                reason = ("旧「发送节目」仅支持 Android 设备（ADB 推包+解压+重启播放器）；"
+                          "Linux 设备请用「协议发送节目」: " + ", ".join(non_android))
+                if missing_upgrade:
+                    reason += "；其中无文件配置: " + ", ".join(missing_upgrade)
+                self.control_panel.set_capability_enabled(
+                    CAP_SEND_PROGRAM, False, reason)
+            elif missing_upgrade:
+                self.control_panel.set_capability_enabled(
+                    CAP_SEND_PROGRAM, False,
+                    "当前机型无发送节目能力（无文件配置）: "
+                    + ", ".join(missing_upgrade))
+            else:
+                self.control_panel.set_capability_enabled(CAP_SEND_PROGRAM, True)
+
+            if missing_upgrade:
+                self.control_panel.set_capability_enabled(
+                    CAP_EXPORT_PROGRAM, False,
+                    "当前机型无节目导出能力（无文件配置）: "
+                    + ", ".join(missing_upgrade))
+            else:
+                self.control_panel.set_capability_enabled(CAP_EXPORT_PROGRAM, True)
+
+            missing_init = [
+                device_id for device_id in ids
+                if get_init_config(self._device_model(device_id)) is None]
+            if missing_init:
+                self.control_panel.set_capability_enabled(
+                    CAP_COUNT_INIT, False,
+                    "当前机型未配置开关机初始化（无文件配置）: "
+                    + ", ".join(missing_init))
+            else:
+                self.control_panel.set_capability_enabled(CAP_COUNT_INIT, True)
         self._refresh_protocol_send_enabled()
+        self._refresh_adb_controls_enabled()
+        self._refresh_ssh_controls_enabled()
+
+    def on_device_selected(self, selected_devices):
+        """设备选择变化时的处理：统一刷新各能力对应按钮的可用性。"""
+        self._refresh_device_capabilities()
         
     def on_clear_log(self):
         """清空日志时的处理"""
@@ -1124,6 +1409,10 @@ class MainWindow(BaseWindow):
             return
 
         device = selected[0]
+        if not is_channel_enabled(device['id'], self.comm_settings):
+            self.log(f"设备 {device['id']} 已在通信管理中关闭对应协议监听，无法协议截图",
+                     is_warning=True)
+            return
         save_dir = self.control_panel.screenshot_path
         self.log(f"预览截图: {device['id']}（{device.get('ip', '')}）", stamp=True)
         dialog = ScreenshotPreviewDialog(
@@ -1133,41 +1422,109 @@ class MainWindow(BaseWindow):
 
     # ---------------------------------------------------------------- 协议发送节目
 
+    @staticmethod
+    def _protocol_target_problem(selected, settings=None):
+        """协议发送设备选择校验：可发送返回空串，否则返回带拆分指引的原因。"""
+        from service.ssh_service import is_linux_device
+        if not selected:
+            return "请先勾选 Android 或 Linux 常规系列设备"
+        comm = settings or current_settings()
+        android, linux, unsupported = [], [], []
+        for info in selected:
+            device_id = str(info.get('id', ''))
+            dev_type = device_id.split('-')[0] if '-' in device_id else device_id
+            if is_android_device(device_id):
+                if not is_channel_enabled(device_id, comm):
+                    unsupported.append(
+                        f"{device_id}（通信管理中已关闭 10001（Android 设备）监听）")
+                    continue
+                android.append(device_id)
+            elif is_linux_device(device_id) and dev_type != "Q910":
+                if not is_channel_enabled(device_id, comm):
+                    unsupported.append(
+                        f"{device_id}（通信管理中已关闭 9527（Linux 设备）监听）")
+                    continue
+                linux.append(device_id)
+            elif dev_type == "Q910":
+                unsupported.append(f"{device_id}（Q910 仅支持 SSH，不支持 9527 协议）")
+            else:
+                unsupported.append(device_id)
+        if unsupported:
+            return ("协议发送仅支持 Android（MagicPlayer）与 Linux 常规系列（Linux SDK1）设备；"
+                    "以下设备不支持: " + ", ".join(unsupported))
+        if android and linux:
+            return ("当前同时选中 Android 与 Linux 设备，请拆分后分别发送："
+                    f"Android 走 MagicPlayer 协议（{', '.join(android)}），"
+                    f"Linux 走 Linux SDK1 协议（{', '.join(linux)}）")
+        missing_ip = [str(info.get('id', '')) for info in selected if not info.get('ip')]
+        if missing_ip:
+            return "设备 IP 未就绪: " + ", ".join(missing_ip)
+        return ""
+
     def _refresh_protocol_send_enabled(self):
-        """按选中设备刷新「协议发送节目」按钮：仅 Android 且协议通道可用时启用。"""
+        """按选中设备刷新「协议发送节目」：按设备类型自动适配协议通道。"""
         if self._protocol_send_running or (
                 self.protocol_program_worker is not None
                 and self.protocol_program_worker.isRunning()):
             self.control_panel.set_protocol_send_enabled(False, "协议发送任务进行中…")
             return
         selected = self.device_list_view.get_selected_devices_info()
-        if not selected:
-            self.control_panel.set_protocol_send_enabled(False, "请先勾选 Android 设备")
-            return
-        non_android = [info.get('id', '') for info in selected
-                       if not is_android_device(info.get('id', ''))]
-        if non_android:
-            self.control_panel.set_protocol_send_enabled(
-                False, "仅 Android 设备支持协议发送节目（Linux 机型置灰）: " + ", ".join(non_android))
-            return
-        missing_ip = [info.get('id', '') for info in selected if not info.get('ip')]
-        if missing_ip:
-            self.control_panel.set_protocol_send_enabled(
-                False, "设备 IP 未就绪: " + ", ".join(missing_ip))
+        problem = self._protocol_target_problem(selected, self.comm_settings)
+        if problem:
+            self.control_panel.set_protocol_send_enabled(False, problem)
             return
         service = get_protocol_query_service()
-        cached = {info['id']: service.cached_supported(info.get('ip', '')) for info in selected}
+        cached = {}
+        for info in selected:
+            device_id = str(info.get('id', ''))
+            ip = info.get('ip', '')
+            if is_android_device(device_id):
+                cached[device_id] = service.cached_supported(ip)
+            else:
+                cached[device_id] = self._linux_protocol_cache.get(ip)
         if all(value is True for value in cached.values()):
             self.control_panel.set_protocol_send_enabled(True)
             return
-        unavailable = [info['id'] for info in selected if cached.get(info['id']) is False]
-        if unavailable:
-            self.control_panel.set_protocol_send_enabled(
-                False, "协议通道不可用: " + ", ".join(unavailable))
+        if any(value is False for value in cached.values()):
+            self._apply_protocol_availability(selected, cached)
             return
         # 缓存未命中：后台探测，不阻塞 GUI（探测完成后回调刷新按钮）
         self.control_panel.set_protocol_send_enabled(False, "正在检测协议通道 ...")
         self._probe_protocol_devices(selected)
+
+    def _apply_protocol_availability(self, selected, cached):
+        """按协议探测结果刷新「协议发送节目」：Linux 协议不可用时回落 SSH 导入。"""
+        from service.ssh_service import is_linux_device
+        android_bad = []
+        linux_unavailable = []
+        for info in selected:
+            device_id = str(info.get('id', ''))
+            if cached.get(device_id) is True:
+                continue
+            if is_android_device(device_id):
+                android_bad.append(device_id)
+            else:
+                linux_unavailable.append(info)
+        if android_bad:
+            self.control_panel.set_protocol_send_enabled(
+                False, "协议通道不可用: " + ", ".join(android_bad))
+            return
+        if not linux_unavailable:
+            self.control_panel.set_protocol_send_enabled(True)
+            return
+        no_fallback = []
+        for info in linux_unavailable:
+            device_id = str(info.get('id', ''))
+            if not is_linux_device(device_id):
+                no_fallback.append(f"{device_id}（无 SSH 能力）")
+            elif not str(info.get('password') or '').strip():
+                no_fallback.append(f"{device_id}（设备密码为空，无法回落 SSH 导入）")
+        if no_fallback:
+            self.control_panel.set_protocol_send_enabled(
+                False, "协议通道不可用且无法回落 SSH 导入: " + "、".join(no_fallback))
+            return
+        self.control_panel.set_protocol_send_enabled(
+            True, "协议不可用，将回落 SSH 导入（需要设备密码）")
 
     def _probe_protocol_devices(self, selected):
         """后台探测选中设备的协议支持面（带 token 防过期结果覆盖新选择）。"""
@@ -1190,48 +1547,42 @@ class MainWindow(BaseWindow):
             self.control_panel.set_protocol_send_enabled(False, "协议发送任务进行中…")
             return
         selected = self.device_list_view.get_selected_devices_info()
-        if not selected:
-            self.control_panel.set_protocol_send_enabled(False, "请先勾选 Android 设备")
-            return
-        if any(not is_android_device(info.get('id', '')) for info in selected):
-            self.control_panel.set_protocol_send_enabled(
-                False, "仅 Android 设备支持协议发送节目（Linux 机型置灰）")
+        problem = self._protocol_target_problem(selected, self.comm_settings)
+        if problem:
+            self.control_panel.set_protocol_send_enabled(False, problem)
             return
         results = results if isinstance(results, dict) else {}
         service = get_protocol_query_service()
-        bad = []
+        values = {}
         for info in selected:
             device_id = info.get('id', '')
+            ip = info.get('ip', '')
             value = results.get(device_id)
-            if value is None:
-                value = service.cached_supported(info.get('ip', ''))
-            if value is not True:
-                bad.append(device_id)
-        if bad:
-            self.control_panel.set_protocol_send_enabled(
-                False, "协议通道不可用: " + ", ".join(bad))
-        else:
-            self.control_panel.set_protocol_send_enabled(True)
+            if is_android_device(device_id):
+                if value is None:
+                    value = service.cached_supported(ip)
+            else:
+                if value is not None:
+                    self._linux_protocol_cache[ip] = bool(value)
+                else:
+                    value = self._linux_protocol_cache.get(ip)
+            values[device_id] = value
+        self._apply_protocol_availability(selected, values)
 
     def _release_protocol_probe(self, worker):
         self._protocol_probe_workers.discard(worker)
         worker.deleteLater()
 
     def protocol_send_program(self):
-        """协议发送节目：PlayTask JSON + Socket 素材上传（不执行 am start -S）。"""
+        """协议发送节目：按设备类型自动选择 Android PlayTask / Linux SDK1 链路。"""
         if self._protocol_send_running or (
                 self.protocol_program_worker and self.protocol_program_worker.isRunning()):
             self.log("协议发送节目任务正在进行中，请稍候")
             return
         selected = self.device_list_view.get_selected_devices_info()
-        if not selected:
-            self.log("请先勾选要协议发送节目的 Android 设备", is_error=True)
-            return
-        non_android = [info.get('id', '') for info in selected
-                       if not is_android_device(info.get('id', ''))]
-        if non_android:
-            self.log("协议发送节目仅支持 Android 设备（Linux 机型不支持协议）: "
-                     + ", ".join(non_android), is_error=True)
+        problem = self._protocol_target_problem(selected, self.comm_settings)
+        if problem:
+            self.log(problem, is_error=True)
             return
 
         dialog = UpgradeConfirmDialog(selected, program_path, PROGRAM_EXPORT_DIR, parent=self,
@@ -1246,8 +1597,8 @@ class MainWindow(BaseWindow):
             dev_type = device_id.split('-')[0] if '-' in device_id else device_id
             devices.append((device_id, info.get('ip', ''), info.get('password', ''),
                             file_paths.get(dev_type, '')))
-        self.log(f"开始协议发送节目：{len(devices)} 台（PlayTask 协议 + Socket 素材上传，"
-                 "不执行 am start -S）", stamp=True)
+        self.log(f"开始协议发送节目：{len(devices)} 台（按设备类型自动选择协议："
+                 "Android 走 MagicPlayer PlayTask，Linux 走 SDK1 文件更新）", stamp=True)
         self._protocol_send_total = len(devices)
         self._protocol_send_done = 0
         self._protocol_send_ok = 0
@@ -1308,7 +1659,8 @@ class MainWindow(BaseWindow):
         for item in plan:
             self.log(f"  待清理: {item.label}（{item.file_count} 个文件）-> {item.path}")
 
-        self.control_panel.clear_history_button.setEnabled(False)
+        self.control_panel.set_capability_enabled(
+            CAP_CLEAR_HISTORY, False, "清理历史数据任务进行中…")
         self.clear_history_worker = ClearHistoryWorker(plan, self)
         self.clear_history_worker.item_done.connect(self.on_clear_history_item)
         self.clear_history_worker.finished_signal.connect(self.on_clear_history_finished)
@@ -1338,7 +1690,7 @@ class MainWindow(BaseWindow):
                 self.monitor_thread.monitor_service.device_data = FileService.load_device_data()
         except Exception as e:
             logger.debug("[清理] 重新加载监控数据失败: %s", e)
-        self.control_panel.clear_history_button.setEnabled(True)
+        self.control_panel.set_capability_enabled(CAP_CLEAR_HISTORY, True)
         # 本任务刚结束，故只按「其它任务」判定按钮状态
         self.control_panel.set_task_running(
             bool(GLOBAL_TASK.is_active
@@ -1365,9 +1717,24 @@ class MainWindow(BaseWindow):
                 event.ignore()
                 return
         
+        self._closing = True
         self.stop_monitor()
         self.refresh_controller.stop()
         self.background_discovery.stop()
+        # 首次检查线程：先断开信号避免关窗后回调弹框，再协作式停止并等它收尾
+        if self.monitor_check_worker is not None:
+            worker, self.monitor_check_worker = self.monitor_check_worker, None
+            for signal, slot in (
+                    (worker.progress_signal, self.on_monitor_check_progress),
+                    (worker.log_signal, self.log),
+                    (worker.finished_signal, self.on_monitor_check_finished)):
+                try:
+                    signal.disconnect(slot)
+                except (TypeError, RuntimeError):
+                    pass
+            if worker.isRunning():
+                worker.stop()
+                worker.wait()
         # 查询线程若不在此停下，窗口销毁时它还在跑 → QThread 被析构 → 进程崩溃
         if self.serial_manager and self.serial_manager.isRunning():
             self.serial_manager.stop()
@@ -1380,6 +1747,9 @@ class MainWindow(BaseWindow):
         if self.enable_adb_worker and self.enable_adb_worker.isRunning():
             self.enable_adb_worker.stop()
             self.enable_adb_worker.wait()
+        if self.enable_ssh_worker and self.enable_ssh_worker.isRunning():
+            self.enable_ssh_worker.stop()
+            self.enable_ssh_worker.wait(5000)
         if self.clear_history_worker and self.clear_history_worker.isRunning():
             self.clear_history_worker.wait(5000)
         if self.program_export_worker and self.program_export_worker.isRunning():
@@ -1398,19 +1768,74 @@ class MainWindow(BaseWindow):
             ssh_service.close_all()
         except Exception:  # pylint: disable=broad-except
             pass
+        self._ssh_status_timer.stop()
+        if self._ssh_status_worker is not None:
+            worker, self._ssh_status_worker = self._ssh_status_worker, None
+            try:
+                worker.stop()
+                worker.wait(3000)
+            except Exception:  # pylint: disable=broad-except
+                pass
         if self._update_worker and self._update_worker.isRunning():
             self._update_worker.wait(3000)
         event.accept()
     
+    def open_comm_manager(self):
+        """打开「通信管理」弹窗：保存后立即生效并持久化（无需重启）。"""
+        dialog = CommManagerDialog(self.comm_settings, parent=self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        self._apply_comm_settings(dialog.settings())
+        if dialog.refresh_requested():
+            self.refresh_device_list()
+
+    def _apply_comm_settings(self, settings):
+        """保存并立即应用通信管理设置（监听开关/心跳周期/手动找卡偏好）。"""
+        settings = (settings or CommSettings()).normalized()
+        saved = save_comm_settings(settings)
+        self.comm_settings = set_current_settings(settings)
+        apply_runtime_flags(self.comm_settings)
+        self.background_discovery.set_heartbeat_interval(
+            self.comm_settings.heartbeat_interval_seconds)
+        self._manual_find_enabled = self.comm_settings.manual_find_enabled
+        self._manual_targets = self.comm_settings.manual_targets
+        self._refresh_device_capabilities()
+
+        # 通道关闭的设备 SSH 状态置为「未知」，并在 SSH 列可见时按新设置重新回读
+        self._ssh_status_token += 1
+        for info in list(self.device_list_view.get_devices() or []):
+            if not isinstance(info, dict) or not info.get('id'):
+                continue
+            if not is_channel_enabled(info['id'], self.comm_settings):
+                self.device_list_view.update_device_info_field(
+                    info['id'], 'ssh_status', '未知')
+                for device in (self.devices or []):
+                    if device.get('id') == info['id']:
+                        device['ssh_status'] = '未知'
+                        break
+        if self._ssh_status_worker is not None and self._ssh_status_worker.isRunning():
+            self._ssh_status_pending = True
+        else:
+            self._schedule_ssh_status_readback()
+
+        self.log(
+            "通信管理已保存并立即生效："
+            f"监听 9527（Linux）={'开' if self.comm_settings.listen_linux_9527 else '关'}；"
+            f"监听 10001（Android）={'开' if self.comm_settings.listen_android_10001 else '关'}；"
+            f"心跳周期 {self.comm_settings.heartbeat_interval_seconds} 秒"
+            + ("" if saved else "（写入配置文件失败，仅本次运行生效）"),
+            is_warning=not saved, stamp=True)
+
     def refresh_device_list(self):
         """刷新设备列表（统一入口）。
 
         - 未勾选「手动找卡」：广播全网找卡（原行为）；
         - 勾选但目标为空：等价于未勾选（仍走广播找卡），仅提示一行；
         - 勾选且目标非空：按 IP / 区间 / CIDR / 组合定向扫描（广播兜底）。
+        手动找卡设置在「通信管理」弹窗内维护并持久化。
         """
-        manual_on = self.control_panel.manual_find_enabled()
-        targets = self.control_panel.manual_targets() if manual_on else ""
+        manual_on = bool(self._manual_find_enabled)
+        targets = self._manual_targets if manual_on else ""
         if manual_on and not targets:
             self.log("已勾选「手动找卡」但目标为空 → 本次按普通刷新（广播找卡）执行",
                      is_warning=True)
@@ -1434,62 +1859,241 @@ class MainWindow(BaseWindow):
             self.background_discovery.stop()
             self.devices = []
             self._discovered_count = 0
+            self._filtered_devices = []
             self.refresh_controller.refresh(self.control_panel.dev_type,
                                             targets if manual_on else None)
         except Exception as e:
             self.log(f"刷新设备列表失败: {str(e)}", is_error=True)
             self.control_panel.refresh_button.setEnabled(True)
 
-    def enable_adb_for_selected(self):
-        """对勾选的 Android 设备下发协议 Set Development 开启 ADB（usb+tcp/永久）。"""
+    def _refresh_adb_controls_enabled(self):
+        """按选中设备刷新「开启/关闭 ADB」按钮：仅全部为 Android 时可用。"""
+        from service.adb_device_manager import ADBDeviceManager
         if self.enable_adb_worker and self.enable_adb_worker.isRunning():
-            self.log("开启 ADB 任务正在进行中，请稍候")
+            self.control_panel.set_adb_controls_enabled(False, "ADB 任务进行中…")
+            return
+        selected = self.device_list_view.get_selected_devices_info()
+        eligible, reason = ADBDeviceManager.check_adb_toggle_eligibility(selected)
+        if eligible and not self.comm_settings.listen_android_10001:
+            eligible = False
+            reason = "通信管理中已关闭 10001（Android 设备）监听，无法通过协议开关 ADB"
+        self.control_panel.set_adb_controls_enabled(eligible, reason)
+
+    def enable_adb_for_selected(self):
+        """对勾选的 Android 设备批量下发协议 Set Development 开启 ADB（usb+tcp）。"""
+        self._start_adb_control("enable")
+
+    def disable_adb_for_selected(self):
+        """对勾选的 Android 设备批量下发协议 Set Development 关闭 ADB（adbTimer=1）。"""
+        self._start_adb_control("disable")
+
+    def _start_adb_control(self, action):
+        if self.enable_adb_worker and self.enable_adb_worker.isRunning():
+            self.log("ADB 任务正在进行中，请稍候")
             return
 
-        from service.device_utils import is_android_device
+        from service.adb_device_manager import ADBDeviceManager
+        from service.protocol.set_query import adb_timer_ms_from_seconds
 
-        devices = list(getattr(self.device_list_view, 'selected_devices_info', []) or [])
-        targets = [(d['id'], d['ip']) for d in devices if is_android_device(d['id'])]
-        if not targets:
-            self.log("请先勾选 Android 类型的设备（Linux 设备无需开启 ADB）", is_error=True)
+        devices = list(self.device_list_view.get_selected_devices_info())
+        eligible, reason = ADBDeviceManager.check_adb_toggle_eligibility(devices)
+        if eligible and not self.comm_settings.listen_android_10001:
+            eligible = False
+            reason = "通信管理中已关闭 10001（Android 设备）监听，无法通过协议开关 ADB"
+        if not eligible:
+            self.log(reason, is_error=True)
             return
 
-        self.control_panel.enable_adb_button.setEnabled(False)
-        self.log(f"开始为 {len(targets)} 台 Android 设备开启 ADB（协议 Set Development）...",
-                 stamp=True)
+        if action == "disable":
+            reply = QMessageBox.question(
+                self, "关闭 ADB 确认",
+                f"确定要关闭选中 {len(devices)} 台 Android 设备的 ADB 吗？\n"
+                "关闭后旧「发送节目」将无法使用，需要时可重新开启。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                self.log("关闭 ADB 操作已取消")
+                return
 
-        self.enable_adb_worker = EnableAdbWorker(targets, self)
-        self.enable_adb_worker.progress_signal.connect(self.log)
-        self.enable_adb_worker.device_done.connect(self.on_enable_adb_device_done)
-        self.enable_adb_worker.finished_signal.connect(self.on_enable_adb_finished)
-        self.enable_adb_worker.start()
-        self.control_panel.set_task_running(True)
-        self._set_task_status(f"任务：批量开启 ADB 中（{len(targets)} 台）")
+        timer_ms = 0
+        if action == "enable":
+            try:
+                timer_ms = adb_timer_ms_from_seconds(
+                    self.control_panel.adb_duration_text())
+            except ValueError as exc:
+                message = f"ADB 时长输入非法：{exc}"
+                self.log(message, is_error=True)
+                self.control_panel.update_refresh_status(message, is_error=True)
+                return
 
-    def on_enable_adb_device_done(self, device_id, ok, message):
-        """单台设备开启 ADB 完成：刷新表格与内存数据。"""
-        if ok:
-            self.device_list_view.update_device_info_field(device_id, 'adb_status', '开启')
-            for info in (self.devices or []):
-                if info.get('id') == device_id:
-                    info['adb_status'] = '开启'
-                    break
-            self.log(f"{device_id} 开启 ADB 成功 - {message}")
+        targets = [(d['id'], d['ip']) for d in devices]
+        verb = "开启" if action == "enable" else "关闭"
+        if action == "enable":
+            timer_desc = ("长期开启 adbTimer=0" if timer_ms == 0
+                          else f"临时 {timer_ms}ms（{timer_ms // 1000} 秒）")
+            self.log("提示：只有旧「发送节目」需要开启 ADB；「协议发送节目」不需要开启 ADB")
         else:
-            self.log(f"{device_id} 开启 ADB 失败 - {message}", is_error=True)
+            timer_desc = "adbTimer=1"
+        self.log(f"开始为 {len(targets)} 台 Android 设备{verb} ADB"
+                 f"（协议 Set Development，{timer_desc}）...", stamp=True)
 
-    def on_enable_adb_finished(self, ok_count, total):
-        """开启 ADB 任务结束：恢复按钮并汇总结果。"""
-        self.control_panel.enable_adb_button.setEnabled(True)
-        interrupted = bool(self.enable_adb_worker and self.enable_adb_worker.was_stopped)
+        worker = AdbControlWorker(targets, action=action, timer_ms=timer_ms, parent=self)
+        worker.progress_signal.connect(self.log)
+        worker.device_done.connect(self.on_adb_device_done)
+        worker.finished_signal.connect(self.on_adb_finished)
+        self.enable_adb_worker = worker
+        self.control_panel.set_adb_controls_enabled(False, "ADB 任务进行中…")
+        worker.start()
+        self.control_panel.set_task_running(True)
+        self._set_task_status(f"任务：批量{verb} ADB 中（{len(targets)} 台）")
+
+    def on_adb_device_done(self, device_id, ok, message):
+        """单台设备开/关 ADB 完成：刷新表格与内存数据。"""
+        action = getattr(self.enable_adb_worker, "action", "enable")
+        verb = "开启" if action == "enable" else "关闭"
+        if not ok:
+            self.log(f"{device_id} {verb} ADB 失败 - {message}", is_error=True)
+            return
+        status = '开启' if action == "enable" else '未开启'
+        self.device_list_view.update_device_info_field(device_id, 'adb_status', status)
+        self.device_list_view.update_device_info_field(device_id, 'adb_usb_status', status)
+        for info in (self.devices or []):
+            if info.get('id') == device_id:
+                info['adb_status'] = status
+                info['adb_usb_status'] = status
+                break
+        from service.adb_device_manager import ADBDeviceManager
+        ADBDeviceManager.set_cached_status(device_id, status)
+        self.log(f"{device_id} {verb} ADB 成功 - {message}")
+
+    def on_adb_finished(self, ok_count, total):
+        """ADB 开/关任务结束：恢复按钮并汇总结果。"""
+        worker, self.enable_adb_worker = self.enable_adb_worker, None
+        action = getattr(worker, "action", "enable")
+        verb = "开启" if action == "enable" else "关闭"
+        interrupted = bool(worker and worker.was_stopped)
         suffix = "（已中断，未轮到的设备未处理）" if interrupted else ""
-        self.log(f"开启 ADB 完成：成功 {ok_count}/{total}{suffix}", stamp=True)
-        self.enable_adb_worker = None
+        self.log(f"{verb} ADB 完成：成功 {ok_count}/{total}{suffix}", stamp=True)
+        self._refresh_adb_controls_enabled()
         # 本任务刚结束，故只按「其它任务」判定按钮状态
         self.control_panel.set_task_running(
             bool(GLOBAL_TASK.is_active
                  or (self.clear_history_worker and self.clear_history_worker.isRunning())
                  or (self.monitor_thread and self.monitor_thread.isRunning())))
+        if not self._any_task_running():
+            self._set_task_status("任务：空闲")
+
+    def _refresh_ssh_controls_enabled(self):
+        """按选中设备刷新「开启/关闭 SSH」按钮：按设备类型分别判断（Android/Linux 混合可用）。"""
+        if self.enable_ssh_worker and self.enable_ssh_worker.isRunning():
+            self.control_panel.set_ssh_controls_enabled(False, "SSH 任务进行中…")
+            return
+        selected = self.device_list_view.get_selected_devices_info()
+        eligible, reason = check_ssh_toggle_eligibility(selected, self.comm_settings)
+        self.control_panel.set_ssh_controls_enabled(eligible, reason)
+
+    def enable_ssh_for_selected(self):
+        """对勾选设备批量开启 SSH（Android 走 10001 Set Development，Linux 走 9527 SetSshEnable）。"""
+        self._start_ssh_control("enable")
+
+    def disable_ssh_for_selected(self):
+        """对勾选设备批量关闭 SSH（Android 走 10001 Set Development，Linux 走 9527 SetSshEnable）。"""
+        self._start_ssh_control("disable")
+
+    def _start_ssh_control(self, action):
+        if self.enable_ssh_worker and self.enable_ssh_worker.isRunning():
+            self.log("SSH 任务正在进行中，请稍候")
+            return
+
+        from service import ssh_service
+        from service.device_utils import is_android_device
+
+        devices = list(self.device_list_view.get_selected_devices_info())
+        eligible, reason = check_ssh_toggle_eligibility(devices, self.comm_settings)
+        if not eligible:
+            self.log(reason, is_error=True)
+            self.control_panel.update_refresh_status(reason, is_error=True)
+            return
+
+        android_count = sum(1 for d in devices if is_android_device(d.get('id', '')))
+        linux_count = len(devices) - android_count
+        if action == "disable":
+            reply = QMessageBox.question(
+                self, "关闭 SSH 确认",
+                f"确定要关闭选中 {len(devices)} 台设备的 SSH 吗？\n"
+                f"（Android {android_count} 台走 MagicPlayer TCP 10001；"
+                f"Linux {linux_count} 台走 SDK1 TCP 9527）\n"
+                "关闭后将无法通过 SSH/SFTP 访问这些设备，需要时可重新开启。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No)
+            if reply != QMessageBox.StandardButton.Yes:
+                self.log("关闭 SSH 操作已取消")
+                return
+
+        timer_ms = 0
+        if action == "enable":
+            try:
+                timer_ms = ssh_service.ssh_timer_ms_from_seconds(
+                    self.control_panel.ssh_duration_text())
+            except ValueError as exc:
+                message = f"SSH 时长输入非法：{exc}"
+                self.log(message, is_error=True)
+                self.control_panel.update_refresh_status(message, is_error=True)
+                return
+
+        targets = [(d['id'], d['ip']) for d in devices]
+        verb = "开启" if action == "enable" else "关闭"
+        routes = []
+        if android_count:
+            routes.append(f"Android {android_count} 台：Set Development TCP 10001（加密优先、失败明文重试一次）")
+        if linux_count:
+            routes.append(f"Linux {linux_count} 台：SetSshEnable TCP 9527（AES 受保护通道）")
+        if action == "enable":
+            timer_desc = ("永久开启 sshTimer=0" if timer_ms == 0
+                          else f"临时 {timer_ms}ms（{timer_ms // 1000} 秒）")
+        else:
+            timer_desc = "关闭（sshEnable=false）"
+        self.log(f"开始为 {len(targets)} 台设备{verb} SSH（{'；'.join(routes)}；{timer_desc}）...",
+                 stamp=True)
+
+        worker = SshControlWorker(targets, action=action, timer_ms=timer_ms, parent=self)
+        worker.progress_signal.connect(self.log)
+        worker.device_done.connect(self.on_ssh_device_done)
+        worker.finished_signal.connect(self.on_ssh_finished)
+        self.enable_ssh_worker = worker
+        self.control_panel.set_ssh_controls_enabled(False, "SSH 任务进行中…")
+        worker.start()
+        self.control_panel.set_task_running(True)
+        self._set_task_status(f"任务：批量{verb} SSH 中（{len(targets)} 台）")
+
+    def on_ssh_device_done(self, device_id, ok, message):
+        """单台设备开/关 SSH 完成：逐台明确提示成功或失败原因，并刷新 SSH 状态列。"""
+        action = getattr(self.enable_ssh_worker, "action", "enable")
+        verb = "开启" if action == "enable" else "关闭"
+        if not ok:
+            self.log(f"{device_id} {verb} SSH 失败 - {message}", is_error=True)
+            self.control_panel.update_refresh_status(
+                f"{device_id} {verb} SSH 失败: {message}", is_error=True)
+            return
+        status = '开启' if action == "enable" else '未开启'
+        self.device_list_view.update_device_info_field(device_id, 'ssh_status', status)
+        for info in (self.devices or []):
+            if info.get('id') == device_id:
+                info['ssh_status'] = status
+                break
+        self.log(f"{device_id} {verb} SSH 成功 - {message}")
+        self.control_panel.update_refresh_status(f"{device_id} {verb} SSH 成功")
+
+    def on_ssh_finished(self, ok_count, total):
+        """SSH 开/关任务结束：恢复按钮并汇总结果。"""
+        worker, self.enable_ssh_worker = self.enable_ssh_worker, None
+        action = getattr(worker, "action", "enable")
+        verb = "开启" if action == "enable" else "关闭"
+        interrupted = bool(worker and worker.was_stopped)
+        suffix = "（已中断，未轮到的设备未处理）" if interrupted else ""
+        self.log(f"{verb} SSH 完成：成功 {ok_count}/{total}{suffix}", stamp=True)
+        self._refresh_ssh_controls_enabled()
+        self.control_panel.set_task_running(self._any_task_running())
         if not self._any_task_running():
             self._set_task_status("任务：空闲")
 
@@ -1504,6 +2108,8 @@ class MainWindow(BaseWindow):
             f"已发现 {self._discovered_count} 台设备（正在补全信息...）")
         logger.debug("发现设备 %s (%s)", device_id, ip)
         if not self._is_supported_device(device_id):
+            self._filtered_devices.append(
+                (device_id, device_filter_reason(device_id, self.dev_type)))
             return
         if self.devices is None:
             self.devices = []
@@ -1512,12 +2118,8 @@ class MainWindow(BaseWindow):
         self.device_list_view.add_or_update_device(info)
 
     def _is_supported_device(self, device_id):
-        """该设备ID是否既在支持型号内、又匹配当前设备类型筛选（与找卡层同口径）。"""
-        head = device_id.split('-')[0]
-        if head not in supported_dev_types and device_id not in supported_dev_types:
-            return False
-        pattern = self.dev_type.replace('-', '|')
-        return bool(re.match(f'^({pattern})', device_id))
+        """该设备ID是否既在支持型号内、又匹配当前设备类型筛选（统一走 device_utils）。"""
+        return is_supported_device(device_id, self.dev_type)
 
     @staticmethod
     def _placeholder_device(device_id, ip):
@@ -1533,6 +2135,7 @@ class MainWindow(BaseWindow):
             'main_version': '查询中…',
             'adb_status': '未知',
             'adb_usb_status': '未知',
+            'ssh_status': '未知',
         }
 
     def on_device_row_updated(self, device_info):
@@ -1549,18 +2152,93 @@ class MainWindow(BaseWindow):
         else:
             self.devices.append(dict(device_info))
         if device_info.get('id') in self.device_list_view.get_selected_devices():
-            self._refresh_protocol_send_enabled()
+            self._refresh_device_capabilities()
+        if self._ssh_column_visible() and device_info.get('ssh_status') is None:
+            self._schedule_ssh_status_readback(800)
 
     def on_devices_ready(self, devices):
         """设备信息收集完成：更新表格与状态栏。"""
         self.devices = devices
         self.update_device_list(devices)
         self.control_panel.update_refresh_status(f"当前设备数: {len(devices)}")
-        self.log(f"设备列表已刷新，共 {len(devices)} 台设备")
+        stats = self.refresh_controller.last_stats()
+        found = stats.get('found', self._discovered_count)
+        queued = stats.get('queued', len(devices))
+        self.log(f"设备列表已刷新，共 {len(devices)} 台设备"
+                 f"（发现 {found} 台，入队 {queued} 台，入表 {len(devices)} 台）")
+        if self._filtered_devices:
+            detail = "、".join(f"{dev}({reason})"
+                               for dev, reason in self._filtered_devices[:10])
+            if len(self._filtered_devices) > 10:
+                detail += f" 等共 {len(self._filtered_devices)} 台"
+            message = f"发现 {found} 台，其中 {len(self._filtered_devices)} 台被过滤：{detail}"
+            self.log(message, is_warning=True)
+            logger.info("找卡统计：%s", message)
         # 以最新设备集合为基线，避免后台心跳把全部设备误报为「上线」
         self.background_discovery.seed([(d['id'], d['ip']) for d in devices])
         self._sync_background_discovery()
-        self._refresh_protocol_send_enabled()
+        self._schedule_ssh_status_readback()
+
+    # ---------------------------------------------------------------- SSH 状态列回读
+
+    def _ssh_column_visible(self):
+        """设备列表「SSH」列当前是否显示（默认隐藏）。"""
+        checkbox = self.device_list_view.column_checkboxes.get(11)
+        return bool(checkbox is not None and checkbox.isChecked())
+
+    def _on_ssh_column_toggled(self, *_args):
+        """显示 SSH 列时触发一次回读；隐藏时不发任何请求。"""
+        if self._closing or not self._ssh_column_visible():
+            return
+        self._schedule_ssh_status_readback()
+
+    def _schedule_ssh_status_readback(self, delay_ms=0):
+        """合并短时间内的多次触发（如刷新时逐台到行），延迟发起一次回读。"""
+        if self._closing or not self._ssh_column_visible():
+            return
+        self._ssh_status_timer.start(max(0, int(delay_ms)))
+
+    def _start_ssh_status_readback(self):
+        """后台批量回读设备 SSH 开启状态（仅 SSH 列可见且有设备时执行）。"""
+        if self._closing or not self._ssh_column_visible():
+            return
+        devices = [info for info in (self.device_list_view.get_devices() or [])
+                   if isinstance(info, dict) and info.get('id') and info.get('ip')]
+        if not devices:
+            return
+        if self._ssh_status_worker is not None and self._ssh_status_worker.isRunning():
+            self._ssh_status_pending = True
+            return
+        self._ssh_status_token += 1
+        token = self._ssh_status_token
+        worker = SshStatusWorker(devices, parent=self)
+        worker.device_status.connect(
+            lambda device_id, status, t=token: self._on_ssh_status_readback(
+                device_id, status, t))
+        worker.finished_all.connect(
+            lambda t=token: self._on_ssh_status_readback_finished(t))
+        self._ssh_status_worker = worker
+        worker.start()
+
+    def _on_ssh_status_readback(self, device_id, status, token):
+        """回读结果到达：仅当仍属当前轮次时写入设备列表 SSH 列。"""
+        if self._closing or token != self._ssh_status_token:
+            return
+        self.device_list_view.update_device_info_field(device_id, 'ssh_status', status)
+        for info in (self.devices or []):
+            if info.get('id') == device_id:
+                info['ssh_status'] = status
+                break
+
+    def _on_ssh_status_readback_finished(self, _token):
+        worker, self._ssh_status_worker = self._ssh_status_worker, None
+        if worker is not None:
+            worker.deleteLater()
+        if self._closing:
+            return
+        if self._ssh_status_pending:
+            self._ssh_status_pending = False
+            self._schedule_ssh_status_readback()
 
     def _sync_background_discovery(self):
         """按「监控是否运行」决定后台心跳的启停（监控运行时不跑）。"""
@@ -1596,6 +2274,7 @@ class MainWindow(BaseWindow):
             # 仅对新增设备补全信息（并行、逐台回报 → 插入/更新该行）
             self.refresh_controller.fetch_device_info(added)
 
+        self._refresh_device_capabilities()
         count = len(self.devices or [])
         self.control_panel.update_refresh_status(f"当前设备数: {count}")
 
@@ -1611,50 +2290,71 @@ class MainWindow(BaseWindow):
         """设备查找线程结束：恢复刷新按钮。"""
         self.control_panel.refresh_button.setEnabled(True)
 
+    # ---------------------------------------------------------------- 自动更新
+    #
+    # 触发时机：设备重启后（程序启动完成）按 update-settings.json 的
+    #   auto_check_delay_seconds（默认 10 秒）延迟自动执行「检查 → 下载 → 暂存」；
+    #   已下载的更新在下次启动最早处由 main.py 的 apply_pending_update() 自动应用。
+    # 静默失败：配置读取/网络/验签/下载任何失败都不弹窗、不阻塞主流程，仅写文件日志；
+    # 日志提示：发现新版本并下载完成时同时写入界面日志与状态栏，其余结果仅写文件日志。
+
     def _start_startup_update_check(self):
-        """启动后按配置延迟检查在线更新（失败静默，仅更新状态栏）。"""
+        """程序启动后安排一次自动更新检查（替代原「帮助 → 检查更新」手动入口）。"""
         try:
             from pathlib import Path
             from business.update.settings import load_settings
             from config import PROJECT_ROOT
-            delay = load_settings(Path(PROJECT_ROOT)).auto_check_delay_seconds
-        except Exception:  # pylint: disable=broad-except
+            update_settings = load_settings(Path(PROJECT_ROOT))
+            if not update_settings.enabled or not update_settings.auto_check_on_start:
+                logger.info("自动更新检查已关闭（enabled=%s, auto_check_on_start=%s）",
+                            update_settings.enabled, update_settings.auto_check_on_start)
+                return
+            delay = max(0.0, float(update_settings.auto_check_delay_seconds))
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning("读取自动更新配置失败，使用默认延迟 10 秒: %s", exc)
             delay = 10.0
-        QTimer.singleShot(max(0, int(delay * 1000)), self._run_startup_update_check)
+        logger.info("自动更新检查已安排在程序启动后 %.1f 秒执行（启动触发、失败静默）", delay)
+        QTimer.singleShot(int(delay * 1000), self._run_startup_update_check)
 
     def _run_startup_update_check(self):
-        self._update_worker = UpdateCheckWorker(mode="startup", parent=self)
-        self._update_worker.result_ready.connect(self._on_startup_update_result)
-        self._update_worker.failed.connect(lambda _msg: None)
-        self._update_worker.start()
+        """后台启动自动更新检查线程（不占 UI 线程；防重复启动）。"""
+        if self._closing:
+            return
+        if self._update_worker is not None and self._update_worker.isRunning():
+            logger.info("自动更新检查已在进行中，跳过重复触发")
+            return
+        logger.info("开始自动更新检查（启动后自动触发）")
+        worker = UpdateCheckWorker(mode="startup", parent=self)
+        self._update_worker = worker
+        worker.result_ready.connect(self._on_startup_update_result)
+        worker.failed.connect(self._on_startup_update_failed)
+        worker.start()
+
+    def _on_startup_update_failed(self, message):
+        """更新检查线程异常：静默处理（不弹窗、不改状态栏），只写运行日志。"""
+        logger.warning("自动更新检查失败（已静默忽略，不影响主流程）: %s", message)
 
     def _on_startup_update_result(self, outcome):
-        if getattr(outcome, "available", False) and not getattr(outcome, "skipped", False):
-            self.log(outcome.message, stamp=True)
-            self.update_status_bar(outcome.message)
-
-    def check_for_updates(self):
-        """菜单「帮助 → 检查更新」：后台检查并下载增量文件，重启生效。"""
-        self.update_status_bar("正在检查更新...")
-        self._update_worker = UpdateCheckWorker(mode="manual", parent=self)
-        self._update_worker.result_ready.connect(self._on_manual_update_result)
-        self._update_worker.failed.connect(self._on_manual_update_failed)
-        self._update_worker.start()
-
-    def _on_manual_update_failed(self, message):
-        self.update_status_bar("检查更新失败")
-        QMessageBox.warning(self, "检查更新", f"检查更新失败：{message}")
-
-    def _on_manual_update_result(self, result):
-        check = result.check
-        if not check.available:
-            self.update_status_bar(f"当前版本 {check.current} 已是最新")
-            QMessageBox.information(self, "检查更新", f"当前版本 {check.current} 已是最新。")
+        """自动更新检查结果：发现新版本才写界面日志/状态栏，其余只写文件日志。"""
+        if self._closing:
             return
-        self.log(f"在线更新：{check.current} -> {check.latest}，下载 {len(result.downloaded)} 个文件", stamp=True)
-        self.update_status_bar(f"新版本 {check.latest} 已下载，重启生效")
-        QMessageBox.information(
-            self, "检查更新",
-            f"发现新版本 {check.latest}（当前 {check.current}），已下载 {len(result.downloaded)} 个变化文件。\n"
-            "重启软件即完成更新。",
-        )
+        available = bool(getattr(outcome, "available", False))
+        skipped = bool(getattr(outcome, "skipped", False))
+        message = getattr(outcome, "message", "") or ""
+        current = getattr(outcome, "current", "")
+        latest = getattr(outcome, "latest", "")
+        if skipped:
+            logger.info("自动更新检查未执行/已跳过（静默）: %s", message)
+            return
+        if not available:
+            logger.info("自动更新检查：当前版本 %s 已是最新", current)
+            return
+        # 菜单入口已移除：替换旧文案里对「菜单」的引用
+        message = message.replace("，请在菜单中手动更新", "（更新设置为仅检查不下载）")
+        if "下载失败" in message:
+            logger.warning("自动更新：%s", message)
+            self.log(f"自动更新：{message}", is_warning=True, stamp=True)
+            return
+        logger.info("自动更新：%s", message)
+        self.log(f"自动更新：{message}", stamp=True)
+        self.update_status_bar(message)

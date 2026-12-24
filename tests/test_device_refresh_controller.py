@@ -73,7 +73,13 @@ def test_accepts_device_filters_by_support_and_dev_type():
     # pylint: disable=protected-access
     assert controller._accepts_device("H16-26-A0419") is True
     assert controller._accepts_device("A3L-00-A7729") is True
-    assert controller._accepts_device("Q910-D26-002B8") is False   # 不支持型号
+    # 聚合项按“全部支持型号”处理：Q910 / D36 不再被误伤
+    assert controller._accepts_device("Q910-D26-002B8") is True
+    assert controller._accepts_device("D36-00-0001") is True
+    assert controller._accepts_device("XX-00-0001") is False       # 不在支持清单
+    controller._dev_type = "H16"
+    assert controller._accepts_device("H16-26-A0419") is True
+    assert controller._accepts_device("Q910-D26-002B8") is False   # 不匹配当前型号
     # pylint: enable=protected-access
 
 
@@ -90,7 +96,7 @@ def test_device_found_submits_info_fetch_immediately():
     assert found == [("H16-26-A0419", "192.168.81.94")]
     assert controller._manager.calls == ["H16-26-A0419 192.168.81.94"]  # pylint: disable=protected-access
 
-    # 不支持的型号：仅转发信号（供 UI 判断），不提交补全
+    # 不匹配当前型号：仅转发信号（供 UI 判断），不提交补全
     controller._on_device_found("Q910-D26-002B8", "192.168.1.230")   # pylint: disable=protected-access
     assert controller._manager.calls == ["H16-26-A0419 192.168.81.94"]  # pylint: disable=protected-access
 
@@ -183,6 +189,30 @@ def test_raw_list_waits_while_tasks_pending():
 
     controller._on_all_tasks_completed()           # pylint: disable=protected-access
     assert len(ready) == 1
+
+
+def test_last_stats_tracks_found_queued_table_and_filtered():
+    """统计口径：发现=UDP原始数，入队=提交补全数，入表=最终设备数，过滤=被型号过滤数。"""
+    controller = DeviceRefreshController()
+    controller._dev_type = "A-B-C-D-H"             # pylint: disable=protected-access
+    manager = _FakePendingManager(True)
+    controller._manager = manager                  # pylint: disable=protected-access
+
+    # pylint: disable=protected-access
+    controller._on_device_found("A3L-00-A7729", "192.168.1.1")
+    controller._on_device_found("D36-00-0001", "192.168.1.2")
+    controller._on_device_found("XX-00-0001", "192.168.1.3")
+    controller._on_raw_list(["A3L-00-A7729 192.168.1.1", "D36-00-0001 192.168.1.2"])
+    controller._on_device_info({'id': 'A3L-00-A7729', 'ip': '192.168.1.1'})
+    controller._on_device_info({'id': 'D36-00-0001', 'ip': '192.168.1.2'})
+    controller._on_all_tasks_completed()
+    stats = controller.last_stats()
+    # pylint: enable=protected-access
+
+    assert stats == {
+        'found': 3, 'queued': 2, 'table': 2, 'filtered': 1, 'dev_type': "A-B-C-D-H"}
+    assert manager.calls == [
+        "A3L-00-A7729 192.168.1.1", "D36-00-0001 192.168.1.2"]
 
 
 def test_background_discovery_filters_devices(monkeypatch):

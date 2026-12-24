@@ -6,10 +6,9 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta
-import re
 import json
 from config import (
-    supported_dev_types, getinfo_path, USE_PYTHON_PASSWORD, USE_PROTOCOL_QUERY,
+    getinfo_path, USE_PYTHON_PASSWORD, USE_PROTOCOL_QUERY,
     PROTOCOL_CONNECT_TIMEOUT, PROTOCOL_RECV_TIMEOUT,
 )
 import html
@@ -21,6 +20,7 @@ from .device_utils import (
     get_project_root, PROJECT_ROOT, TOOLS_DIR, ADB_CMD,
     ANDROID_DEV_TYPES, LINUX_DEV_TYPES, DEVICE_OTG_CONFIG,
     get_tool_path, run_command, calculate_md5, is_android_device,
+    device_filter_reason, is_supported_device,
 )
 from .adb_service import ADBService
 from .adb_device_manager import ADBDeviceManager
@@ -31,6 +31,7 @@ from .protocol.command_query import (
     exec_command_triple, exec_if_supported,
 )
 from .protocol.device_info_query import query_device_info
+from .protocol.linux_sdk1 import query_device_basics as query_linux_device_basics
 from .linux_version import query_version as query_linux_version
 
 logger = get_logger(__name__)
@@ -83,16 +84,43 @@ class ToolService:
             'adb_usb_status': "未知",
         }
 
-        # Linux：只取密码 + 版本（主版本走 SSH 读版本文件；OTA 无 → N/A）
+        # Linux：协议优先（GetDeviceInfo/GetDeviceName/GetEth0Info），不可用时回落 SSH
         if not ToolService.is_android_device(device_id):
             info['system_type'] = 'Linux'
             info['adb_status'] = '不支持'
             info['adb_usb_status'] = '不支持'
+            protocol_info = None
+            if USE_PROTOCOL_QUERY and ssh_service.supports_linux_protocol(device_id):
+                try:
+                    protocol_info = query_linux_device_basics(
+                        ip,
+                        connect_timeout=(connect_timeout or PROTOCOL_CONNECT_TIMEOUT),
+                        recv_timeout=(recv_timeout or PROTOCOL_RECV_TIMEOUT),
+                    )
+                except Exception as exc:  # pylint: disable=broad-except
+                    logger.debug("设备 %s Linux 协议设备信息查询异常: %s", device_id, exc)
+                    protocol_info = None
+            if protocol_info and any(protocol_info.get(key) for key in (
+                    'mac_address', 'device_name', 'main_version')):
+                info['mac_address'] = protocol_info.get('mac_address') or "N/A"
+                info['device_name'] = protocol_info.get('device_name') or "N/A"
+                info['main_version'] = protocol_info.get('main_version') or "N/A"
+                info['ota_version'] = "N/A"
+                logger.info(
+                    "[ToolService] %s Linux 协议取数成功: MAC=%s 名称=%s 主版本=%s",
+                    device_id, info['mac_address'], info['device_name'],
+                    info['main_version'])
+                return info
+            logger.info("[ToolService] %s Linux 协议取数不可用，回落 SSH", device_id)
+            mac_address, device_name, _ = ToolService.get_advanced_device_info(
+                device_id, ip, password)
+            info['mac_address'] = mac_address
+            info['device_name'] = device_name
             ota_version, main_version = ToolService.get_version_info(device_id, ip, password)
             info['ota_version'] = ota_version
             info['main_version'] = main_version
-            logger.info("[ToolService] %s Linux 机型取数: 主版本=%s OTA=%s",
-                        device_id, main_version, ota_version)
+            logger.info("[ToolService] %s Linux SSH 回落取数: MAC=%s 名称=%s 主版本=%s OTA=%s",
+                        device_id, mac_address, device_name, main_version, ota_version)
             return info
 
         # Android：协议优先（一次 Get）
@@ -160,9 +188,6 @@ class ToolService:
         """
         调用DeviceId.exe找到设备后补全信息（Android 协议优先，Linux 仅取密码）
         """
-        # 构造grep模式
-        pattern = dev_type.replace('-', '|')
-
         # 调用DeviceId.exe
         device_id_exe = ToolService.get_tool_path('DeviceId.exe')
         stdout, stderr, returncode = ToolService.run_command(device_id_exe)
@@ -170,23 +195,23 @@ class ToolService:
             logger.warning("DeviceId.exe 错误: %s", stderr)
             return []
 
-        # 过滤符合模式的设备并补全信息
+        # 过滤符合统一口径的设备并补全信息
         devices = []
         for line in stdout.split('\n'):
-            if line.split('-')[0] not in supported_dev_types:
+            parts = line.strip().split()
+            if len(parts) < 2:
                 continue
-
-            if re.match(f'^({pattern})', line):
-                parts = line.strip().split()
-                if len(parts) >= 2:
-                    device_id = parts[0]
-                    ip = parts[1]
-                    password = ToolService.get_password(device_id)
-                    device_info = {'id': device_id, 'ip': ip, 'password': password}
-                    device_info.update(
-                        ToolService._build_device_info(
-                            device_id, ip, password, enable_adb_fallback=False))
-                    devices.append(device_info)
+            device_id, ip = parts[0], parts[1]
+            if not is_supported_device(device_id, dev_type):
+                logger.info("忽略设备 %s（%s）",
+                            device_id, device_filter_reason(device_id, dev_type))
+                continue
+            password = ToolService.get_password(device_id)
+            device_info = {'id': device_id, 'ip': ip, 'password': password}
+            device_info.update(
+                ToolService._build_device_info(
+                    device_id, ip, password, enable_adb_fallback=False))
+            devices.append(device_info)
 
         return devices
 
@@ -252,23 +277,34 @@ class ToolService:
                 if own_connection:
                     ToolService.run_command(f"{ADB_CMD} disconnect {ip}:5555")
             else:
-                # Linux设备使用SSH方式
-                # 初始化连接
-                stdout, stderr, _ = ToolService.initialize_connection(ip, password)
-                if not stderr:
-                    plink_exe = ToolService.get_tool_path('plink.exe')
-                    getinfo_path_fixed = os.path.normpath(getinfo_path)
-                    cmd = f'"{plink_exe}" -batch -no-antispoof -l root -pw "{password}" "{ip}" -m "{getinfo_path_fixed}"'
-                    stdout, stderr, returncode = ToolService.run_command(cmd, timeout=15)
-                    if stdout and not stderr:
-                        try:
-                            info_parts = stdout.split()
-                            if len(info_parts) >= 3:
-                                mac_address = info_parts[0]
-                                device_name = html.unescape(info_parts[1])
-                                system_type = info_parts[2]
-                        except Exception as parse_e:
-                            logger.warning("解析设备信息失败: %s", parse_e)
+                # Linux 设备：协议优先（不依赖 SSH 是否开启），协议不可达才走 SSH
+                system_type = "Linux"
+                protocol_info = None
+                if USE_PROTOCOL_QUERY and ssh_service.supports_linux_protocol(device_id):
+                    try:
+                        protocol_info = query_linux_device_basics(ip)
+                    except Exception as exc:  # pylint: disable=broad-except
+                        logger.debug("设备 %s (%s) Linux 协议基础信息查询异常: %s",
+                                     device_id, ip, exc)
+                if protocol_info and any(protocol_info.get(key) for key in (
+                        'mac_address', 'device_name')):
+                    mac_address = protocol_info.get('mac_address') or "N/A"
+                    device_name = protocol_info.get('device_name') or "N/A"
+                    return mac_address, device_name, system_type
+                mac, mac_error = ssh_service.read_linux_mac(ip, password)
+                if mac_error:
+                    logger.warning("设备 %s (%s) 获取 MAC 失败: %s",
+                                   device_id, ip, mac_error)
+                    mac_address = mac_error
+                else:
+                    mac_address = mac
+                name, name_error = ssh_service.read_linux_device_name(ip, password)
+                if name_error:
+                    logger.warning("设备 %s (%s) 获取设备名称失败: %s",
+                                   device_id, ip, name_error)
+                    device_name = name_error
+                else:
+                    device_name = name
         except Exception as e:
             logger.warning("获取设备信息时出错: %s", e)
         
@@ -318,10 +354,17 @@ class ToolService:
                     ToolService.run_command(f"{ADB_CMD} disconnect {ip}:5555")
             else:
                 # Linux 机型（C08L/C16L/D16/D36/Q910）：
-                #  · **无 OTA 版本**（设备端不存在 OTA 版本文件）→ 固定 N/A，跳过查询；
-                #  · 主版本取设备端发行版本文件 /root/Box/version/version
-                #    （旧实现在此跑 Android 专用的 getprop/dumpsys，Linux 上必然取不到值）。
-                main_version = query_linux_version(ip, password)
+                #  · **无 OTA 版本**（设备端不存在 OTA 版本文件）→ 固定 N/A；
+                #  · 主版本优先协议 GetDeviceInfo 的 version.app；协议不可用回落
+                #    设备端发行版本文件 /root/Box/version/version。
+                protocol_main = ""
+                if USE_PROTOCOL_QUERY and ssh_service.supports_linux_protocol(device_id):
+                    try:
+                        info = query_linux_device_basics(ip)
+                        protocol_main = (info or {}).get("main_version", "")
+                    except Exception as exc:  # pylint: disable=broad-except
+                        logger.debug("设备 %s Linux 协议版本查询异常: %s", device_id, exc)
+                main_version = protocol_main or query_linux_version(ip, password)
         except Exception as e:
             logger.warning("获取版本信息时出错: %s", e)
 
@@ -340,14 +383,8 @@ class ToolService:
         「短超时首试 + 长超时兜底」的分级重试。
         """
         try:
-            # 过滤符合模式的设备
+            # 过滤符合统一口径的设备
             if not device_stdout or not device_stdout.strip():
-                return None
-
-            if device_stdout.split('-')[0] not in supported_dev_types:
-                return None
-
-            if not re.match(f'^({pattern})', device_stdout):
                 return None
 
             parts = device_stdout.strip().split()
@@ -355,6 +392,11 @@ class ToolService:
                 return None
 
             device_id = parts[0]
+            if not is_supported_device(device_id, pattern):
+                logger.info("忽略设备 %s（%s）",
+                            device_id, device_filter_reason(device_id, pattern))
+                return None
+
             ip = parts[1]
             password = ToolService.get_password(device_id)
 

@@ -13,8 +13,14 @@ import threading
 import queue
 import hashlib
 import re
+from functools import lru_cache
 
+from config import SUPPORTED_DEV_TYPES
+from device_config import get_all_models
 from .adb_env import adb_subprocess_env, is_adb_command
+from .logging_service import get_logger
+
+logger = get_logger(__name__)
 
 
 def app_root():
@@ -166,10 +172,59 @@ def fuse_storage_path(path):
     return path
 
 
-ANDROID_DEV_TYPES = ['A3L', 'A4L', 'A5L', 'A6L', 'A7', 'A8', 'B6L', 'B8L', 'C16H', 'H4K', 'H6', 'H8', 'H16', 'H20']
+ANDROID_DEV_TYPES = ['A3L', 'A4L', 'A5L', 'A6L', 'A7', 'A8', 'B6L', 'B8L', 'B8H', 'C16H', 'H4K', 'H6', 'H8', 'H16', 'H20']
 # 定义Linux设备类型列表
 LINUX_DEV_TYPES = ['C08L', 'C16L', 'D16', 'D36', 'Q910']
-"""Linux 机型：不支持 MagicPlayer 协议，走 SSH；也无播放器概念（无启动次数）"""
+"""Linux 机型：不走 MagicPlayer 协议；SDK 1.0（9527）优先，SSH 兜底/脚本执行"""
+
+START_COUNT_UNSUPPORTED = "功能不支持"
+"""启动次数能力缺失的统一提示原文（旧固件不支持时展示）"""
+
+_AGGREGATE_DEV_TYPE_MARKERS = ('-', '|')
+
+
+@lru_cache(maxsize=1)
+def supported_device_types():
+    """全部受支持型号（不含 ``A-B-C-D-H`` 这类聚合项）。
+
+    以 ``device_info.json`` 为准动态合并 ``config.SUPPORTED_DEV_TYPES`` 兜底：
+    配置新增型号后无需改代码即可被找卡链路识别。
+    """
+    models = {model for model in SUPPORTED_DEV_TYPES
+              if model and not any(marker in model
+                                   for marker in _AGGREGATE_DEV_TYPE_MARKERS)}
+    try:
+        models.update(model for model in get_all_models() if model)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning("读取 device_info.json 型号失败，仅使用 SUPPORTED_DEV_TYPES: %s", exc)
+    return frozenset(models)
+
+
+def _is_aggregate_dev_type(dev_type: str) -> bool:
+    """``A-B-C-D-H`` / ``A|B|C|D|H`` 这类聚合项代表“全部支持型号”。"""
+    return any(marker in dev_type for marker in _AGGREGATE_DEV_TYPE_MARKERS)
+
+
+def device_filter_reason(device_id, dev_type=None):
+    """单一过滤判定：返回被过滤原因（可直接展示）；通过返回 ``None``。
+
+    聚合类型（默认下拉 ``A-B-C-D-H``）按“全部支持型号”处理，不再按首字母
+    前缀二次过滤，避免 Q910 等型号被误伤。
+    """
+    if not device_id:
+        return "设备ID为空"
+    head = device_id.split('-')[0]
+    if head not in supported_device_types():
+        return f"型号 {head} 不在支持清单"
+    if dev_type and not _is_aggregate_dev_type(dev_type):
+        if not device_id.startswith(dev_type):
+            return f"型号 {head} 不匹配当前设备类型 {dev_type}"
+    return None
+
+
+def is_supported_device(device_id, dev_type=None):
+    """统一过滤口径：型号受支持且匹配当前设备类型（聚合项代表全部型号）。"""
+    return device_filter_reason(device_id, dev_type) is None
 
 # 加载device_info.json获取OTG配置（**外部优先**：exe 旁边的文件可现场改）
 DEVICE_OTG_CONFIG = {}

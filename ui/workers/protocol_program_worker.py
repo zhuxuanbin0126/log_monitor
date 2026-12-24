@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""协议发送节目后台线程：逐台「解析校验 → PlayTask 下发 → 回读校验」。"""
+"""协议发送节目后台线程：逐台「解析校验 → 协议下发 → 回读校验」
+（Device 类型由 ProtocolProgramService 自动分流：Android PlayTask / Linux SDK1）。"""
 
 from PySide6.QtCore import QThread, Signal
 
@@ -68,7 +69,7 @@ class ProtocolProgramWorker(QThread):
 
 
 class ProtocolProbeWorker(QThread):
-    """后台探测选中 Android 设备的协议通道可用性（不阻塞 GUI 线程）。"""
+    """后台探测选中设备的协议通道可用性（Android 10001 / Linux 9527）。"""
 
     done = Signal(int, object)
     """``(token, {device_id: bool})``；token 用于丢弃过期的选择结果。"""
@@ -80,10 +81,16 @@ class ProtocolProbeWorker(QThread):
         self._devices = [tuple(device) for device in devices]
 
     def run(self) -> None:
+        from service.device_utils import is_android_device
+        from service.protocol.linux_sdk1 import probe_protocol
+
         results = {}
         for device_id, ip in self._devices:
             try:
-                results[device_id] = get_device_status(ip) is not None
+                if is_android_device(device_id):
+                    results[device_id] = get_device_status(ip) is not None
+                else:
+                    results[device_id] = bool(probe_protocol(ip))
             except Exception:  # pylint: disable=broad-except
                 results[device_id] = False
         self.done.emit(self._token, results)

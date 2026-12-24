@@ -6,7 +6,7 @@
 import os
 import sys
 
-VERSION = '1.0.7.1'
+VERSION = '1.0.7.2'
 
 # ============================================================
 # 路径计算
@@ -58,17 +58,28 @@ PROGRAM_EXPORT_DIR = os.path.join(OUTPUT_DIR, "program_export")
 「发送节目」优先从这里取已导出的节目包（见 business.program_package）。"""
 TASK_CHECKPOINT_FILE = os.path.join(OUTPUT_DIR, "task_checkpoint.json")
 """未完成任务检查点：任务被中断/程序关闭后，下次启动据此继续未完成的设备"""
+COMM_SETTINGS_FILE = os.path.join(OUTPUT_DIR, "comm_settings.json")
+"""通信管理设置（监听 9527/10001 开关、心跳周期、手动找卡偏好）：用户修改后落盘持久化"""
+COMM_HEARTBEAT_INTERVAL_SECONDS_DEFAULT = 5
+"""心跳包周期默认值（秒）"""
+COMM_HEARTBEAT_INTERVAL_SECONDS_MIN = 1
+"""心跳包周期下限（秒）"""
+COMM_HEARTBEAT_INTERVAL_SECONDS_MAX = 300
+"""心跳包周期上限（秒）"""
 
 # ============================================================
 # 设备类型配置
 # ============================================================
 
 SUPPORTED_DEV_TYPES = (
-    'A-B-C-D-H', 'A3L', 'A4L', 'A5L', 'A6L', 'B6L', 'B8L',
-    'C08L', 'C16H', 'H4K', 'H6', 'H8', 'D16', 'C16L',
+    'A-B-C-D-H', 'A3L', 'A4L', 'A5L', 'A6L', 'B6L', 'B8L', 'B8H',
+    'C08L', 'C16H', 'H4K', 'H6', 'H8', 'D16', 'D36', 'C16L',
     'A7', 'A8', 'H20', 'H16', 'Q910',
 )
-"""支持的设备类型列表（元组，不可变；``Q910`` 为定制款 Linux 机型）"""
+"""支持的设备类型列表（元组，不可变；``Q910`` 为定制款 Linux 机型）。
+
+实际过滤口径见 :func:`service.device_utils.supported_device_types`：会合并
+``device_info.json`` 中的全部型号，本元组作为兜底保留。"""
 
 DEFAULT_DEV_TYPE = 'A-B-C-D-H'
 """默认设备类型"""
@@ -193,11 +204,13 @@ UDP_PROBE_PACKET = bytes([0x00, 0x00, 0x00, 0x02, 0x01, 0x00])
 UDP_PROBE_INTERVAL = 1.0
 """探测包重发间隔（秒）：设备应答可能延迟数秒，需周期性重发"""
 
-UDP_QUIET_WINDOW = 3.5
-"""收敛静默窗口（秒）：最后一台设备后仍需静默等待的时长"""
+UDP_QUIET_WINDOW = 8.0
+"""收敛静默窗口（秒）：最后一台设备后仍需静默等待的时长。
 
-UDP_MIN_SCAN_SECONDS = 6.0
-"""最短扫描时长（秒）：防止快设备先应答就过早收尾"""
+设备应答存在节流（4~13s），窗口必须 >=8s，否则晚应答设备会在早停时被漏掉。"""
+
+UDP_MIN_SCAN_SECONDS = 8.0
+"""最短扫描时长（秒）：防止快设备先应答就过早收尾（与静默窗口同量级）"""
 
 UDP_SCAN_TIMEOUT = 30.0
 """扫描总超时（秒，上限保护）"""
@@ -211,14 +224,14 @@ PROBE_CONCURRENCY = 48
 PROBE_PER_TARGET_TIMEOUT = 2.0
 """手动找卡逐 IP 单播等待响应超时（秒）"""
 
-PROBE_BROADCAST_MOPUP_TIMEOUT = 8.0
-"""手动找卡中广播兜底的总超时（秒，短窗口加速收尾）"""
+PROBE_BROADCAST_MOPUP_TIMEOUT = 30.0
+"""手动找卡中广播兜底的总超时（秒）：须 > 最短扫描 + 静默窗口，否则静默窗口形同虚设"""
 
-PROBE_BROADCAST_MOPUP_MIN_SCAN = 1.5
-"""手动找卡中广播兜底的最短扫描时长（秒）"""
+PROBE_BROADCAST_MOPUP_MIN_SCAN = UDP_MIN_SCAN_SECONDS
+"""手动找卡中广播兜底的最短扫描时长（秒），与普通找卡同语义"""
 
-PROBE_BROADCAST_MOPUP_QUIET = 1.5
-"""手动找卡中广播兜底的静默收敛窗口（秒）"""
+PROBE_BROADCAST_MOPUP_QUIET = UDP_QUIET_WINDOW
+"""手动找卡中广播兜底的静默收敛窗口（秒），与普通找卡同语义（覆盖设备应答节流）"""
 
 PROBE_BROADCAST_MOPUP_INTERVAL = 0.5
 """手动找卡中广播兜底的探测重发间隔（秒）"""
@@ -230,14 +243,14 @@ PROBE_BROADCAST_MOPUP_INTERVAL = 0.5
 BACKGROUND_DISCOVERY_ENABLED = True
 """后台心跳找卡开关：**监控未运行**时周期性静默探测设备上下线"""
 
-BACKGROUND_DISCOVERY_INTERVAL_MS = 3000
-"""心跳间隔（毫秒）：两轮「在场探测」之间的等待"""
+BACKGROUND_DISCOVERY_INTERVAL_MS = 5000
+"""心跳间隔（毫秒）：两轮「在场探测」之间的等待（默认 5 秒，可在「通信管理」中修改）"""
 
-BACKGROUND_DISCOVERY_PROBE_SECONDS = 2.0
-"""单轮「在场探测」时长（秒）：期间按 ``UDP_PROBE_INTERVAL`` 周期重发探测包"""
+BACKGROUND_DISCOVERY_PROBE_SECONDS = 4.0
+"""单轮「在场探测」时长（秒）：期间按 ``UDP_PROBE_INTERVAL`` 周期重发探测包（节流设备需更长窗口）"""
 
-BACKGROUND_DISCOVERY_OFFLINE_GRACE = 4
-"""判定设备下线的连续未应答轮数（抗设备应答节流导致的抖动）"""
+BACKGROUND_DISCOVERY_OFFLINE_GRACE = 8
+"""判定设备下线的连续未应答轮数（抗设备应答节流 4~13s 导致的表格抖动）"""
 
 
 # ============================================================

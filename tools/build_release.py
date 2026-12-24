@@ -31,6 +31,7 @@ RUNTIME_ITEMS = [
     "README.md",
     "README_1.0.7.0.md",
     "README_1.0.7.1.md",
+    "README_1.0.7.2.md",
     "LICENSE",
     "THIRD-PARTY-NOTICES",
     "CHANGELOG.md",

@@ -1,5 +1,6 @@
 """节目包解析（business.program_package）：结构提取、素材清点、失败分阶段。"""
 
+import hashlib
 import os
 import tarfile
 
@@ -50,6 +51,33 @@ FILELIST_XML = """<?xml version="1.0" encoding="UTF-8"?><List>
     <long name="size" value="823534"/>
   </FileInfo>
 </List>
+"""
+
+LINUX_BOO_TEMPLATE = """<?xml version="1.0" encoding="UTF-8"?>
+<Node Level="1" Type="HD_Controller_Plugin">
+  <Attribute Name="DeviceModel">{device_model}</Attribute>
+  <Attribute Name="Width">128</Attribute>
+  <Attribute Name="Height">512</Attribute>
+  <Attribute Name="__NAME__">C08L</Attribute>
+  <Node Level="2" Type="HD_OrdinaryScene_Plugin">
+    <Attribute Name="FixedDuration">30000</Attribute>
+    <Attribute Name="__NAME__">节目1</Attribute>
+    <Attribute Name="__GUID__">{{prog-1}}</Attribute>
+    <Node Level="3" Type="HD_Frame_Plugin">
+      <Attribute Name="X">0</Attribute>
+      <Attribute Name="Y">0</Attribute>
+      <Attribute Name="Width">128</Attribute>
+      <Attribute Name="Height">512</Attribute>
+      <Attribute Name="__NAME__">图片1</Attribute>
+      <Node Level="4" Type="HD_Photo_Plugin">
+        <Attribute Name="__NAME__">sample</Attribute>
+        <List Name="__FileList__" Index="0">
+          <ListItem FileName="{file_name}" MD5="{md5}" FileKey="Photo"/>
+        </List>
+      </Node>
+    </Node>
+  </Node>
+</Node>
 """
 
 
@@ -161,3 +189,142 @@ def test_find_exported_package_picks_newest_of_model(tmp_path):
     assert found.source_device == "A3L-0002"
     assert pp.find_exported_package(str(base), "C16H") is None
     assert pp.find_exported_package(str(tmp_path / "absent"), "A3L") is None
+
+
+# ---------------------------------------------------------------- Linux 节目包
+
+def _linux_package(tmp_path, *, image_bytes=b"linux-image-bytes", declared_md5=None,
+                   include_asset=True, device_model="C08L", boo_name="linux.boo",
+                   asset_name=None, extra_members=None):
+    image_md5 = hashlib.md5(image_bytes).hexdigest()
+    asset_name = asset_name or f"{image_md5}.png"
+    boo_text = LINUX_BOO_TEMPLATE.format(
+        device_model=device_model, md5=declared_md5 if declared_md5 is not None else image_md5,
+        file_name=f"/root/Box/project/{asset_name}")
+    members = {boo_name: boo_text.encode("utf-8")}
+    if include_asset:
+        members[asset_name] = image_bytes
+    members.update(extra_members or {})
+    return _build_package(tmp_path, members), image_md5, boo_name, asset_name
+
+
+def test_parse_linux_package_structure_assets_and_device_model(tmp_path):
+    pkg, image_md5, boo_name, asset_name = _linux_package(tmp_path)
+    info = pp.parse_package(str(pkg), source_device="C08L-00-A0920")
+
+    assert info.source_kind == "package"
+    assert info.device_kind == "linux"
+    assert info.device_model == "C08L"
+    assert info.program_xml == boo_name
+    assert (info.screen_width, info.screen_height) == (128, 512)
+    assert [p.name for p in info.programs] == ["节目1"]
+    assert info.programs[0].duration_ms == 30000
+    assert info.programs[0].areas[0].width == 128
+    assert info.programs[0].areas[0].height == 512
+    assert info.widget_counts == {"Image": 1}
+
+    assert len(info.assets) == 1
+    asset = info.assets[0]
+    assert asset.logical_name == asset_name
+    assert asset.filename == asset_name
+    assert asset.md5 == image_md5
+    assert asset.declared_md5 == image_md5
+    assert asset.size_bytes == len(b"linux-image-bytes")
+    assert asset.in_package is True
+    assert asset.package_path == asset_name
+    assert asset.md5_mismatch is False
+    assert info.missing_assets == []
+    assert info.warnings == []
+
+
+def test_detect_device_kind_prefers_device_prefix_then_content(tmp_path):
+    assert pp.detect_device_kind("C08L-00-A0920", "android") == "linux"
+    assert pp.detect_device_kind("A3L-0001", "linux") == "android"
+    assert pp.detect_device_kind("", "linux") == "linux"
+    assert pp.detect_device_kind("", "android") == "android"
+    assert pp.detect_device_kind("UNKNOWN-0001", "") == ""
+
+    pkg, *_rest = _linux_package(tmp_path)
+    info = pp.parse_package(str(pkg))
+    assert info.device_kind == "linux"
+
+
+def test_parse_linux_package_missing_asset_warns_not_fails(tmp_path):
+    pkg, image_md5, _boo_name, asset_name = _linux_package(tmp_path, include_asset=False)
+    info = pp.parse_package(str(pkg), source_device="C08L-00-A0920")
+
+    assert info.screen_width == 128 and info.screen_height == 512
+    assert len(info.assets) == 1
+    asset = info.assets[0]
+    assert asset.logical_name == asset_name
+    assert asset.in_package is False
+    assert asset.package_path == ""
+    assert asset.md5 == image_md5
+    assert [item.filename for item in info.missing_assets] == [asset_name]
+    joined = "\n".join(info.warnings)
+    assert "包内不存在" in joined
+    assert asset_name in joined
+
+
+def test_parse_linux_package_md5_mismatch_warns_not_fails(tmp_path):
+    pkg, image_md5, _boo_name, asset_name = _linux_package(
+        tmp_path, declared_md5="0" * 32)
+    info = pp.parse_package(str(pkg), source_device="C08L-00-A0920")
+
+    assert len(info.assets) == 1
+    asset = info.assets[0]
+    assert asset.in_package is True
+    assert asset.package_path == asset_name
+    assert asset.md5 == image_md5
+    assert asset.declared_md5 == "0" * 32
+    assert asset.md5_mismatch is True
+    joined = "\n".join(info.warnings)
+    assert "md5" in joined and "不一致" in joined
+    assert asset_name in joined
+
+
+def test_parse_linux_package_rejects_path_traversal(tmp_path):
+    pkg = tmp_path / "evil_linux.tar.gz"
+    payload = tmp_path / "evil.boo"
+    payload.write_text("<Node Type='HD_Controller_Plugin'/>", encoding="utf-8")
+    with tarfile.open(pkg, "w:gz") as tar:
+        tar.add(payload, arcname="../evil.boo")
+    with pytest.raises(pp.ProgramPackageError) as err:
+        pp.parse_package(str(pkg))
+    assert err.value.stage == "解压节目包"
+    assert "目录穿越" in err.value.message
+
+
+def test_parse_package_rejects_ambiguous_or_unknown_structure(tmp_path):
+    multiple = _build_package(tmp_path, {"a.boo": b"<a/>", "b.boo": b"<b/>"})
+    with pytest.raises(pp.ProgramPackageError) as err:
+        pp.parse_package(str(multiple))
+    assert err.value.stage == "定位节目 XML"
+    assert "多个 .boo" in err.value.message
+
+    bad_boo = _build_package(tmp_path, {"bad.boo": b"not xml"})
+    with pytest.raises(pp.ProgramPackageError) as err:
+        pp.parse_package(str(bad_boo))
+    assert err.value.stage == "解析节目 XML"
+    assert "bad.boo" in err.value.message
+
+    unknown = _build_package(tmp_path, {"notes/readme.txt": b"hello"})
+    with pytest.raises(pp.ProgramPackageError) as err:
+        pp.parse_package(str(unknown))
+    assert err.value.stage == "定位节目 XML"
+
+
+def test_parse_package_prefers_playtask_xml_over_linux_boo(tmp_path):
+    pkg = _build_package(tmp_path, {
+        "PlayTask/PlayTask.xml": PLAYTASK_XML.encode("utf-8"),
+        "Resource/FileList.xml": FILELIST_XML.encode("utf-8"),
+        "Resource/Image/abc.png": b"\x89PNG" + b"0" * 100,
+        "linux.boo": LINUX_BOO_TEMPLATE.format(
+            device_model="C08L", md5="0" * 32,
+            file_name="/root/Box/project/00000000000000000000000000000000.png").encode("utf-8"),
+    })
+    info = pp.parse_package(str(pkg))
+    assert info.device_kind == "android"
+    assert info.program_xml == "PlayTask.xml"
+    assert (info.screen_width, info.screen_height) == (4096, 3200)
+    assert info.widget_counts == {"Image": 1, "Video": 1}

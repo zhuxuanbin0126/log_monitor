@@ -124,6 +124,117 @@ def test_scan_devices_honours_should_stop(monkeypatch):
     assert sock.closed
 
 
+def test_scan_devices_drains_all_packets_from_one_socket(monkeypatch):
+    """一次 select 可读后必须排空该 socket，不能一轮只收 1 包。"""
+    sock = _FakeSocket("192.168.1.10", [
+        (_id_payload("A3L-1111111"), ("192.168.1.101", 9527)),
+        (_id_payload("H16-2222222"), ("192.168.1.102", 9527)),
+        (_id_payload("D36-3333333"), ("192.168.1.103", 9527)),
+    ])
+    monkeypatch.setattr(uf, "open_probe_sockets", lambda: [sock])
+    select_calls = []
+
+    def fake_select(rlist, _w, _x, _t):
+        select_calls.append(1)
+        return ([s for s in rlist if s.responses], [], [])
+
+    monkeypatch.setattr(uf.select, "select", fake_select)
+
+    found = uf.scan_devices(timeout=5, min_scan=0.0, quiet_window=0.0,
+                            probe_interval=0.01)
+
+    assert sorted(d for d, _ in found) == ["A3L-1111111", "D36-3333333", "H16-2222222"]
+    assert len(select_calls) == 1
+
+
+def test_scan_devices_waits_for_quiet_window_before_finishing(monkeypatch):
+    """发现设备后必须继续等到静默窗口结束，不能一收包就早停。"""
+    from types import SimpleNamespace
+
+    sock = _FakeSocket("192.168.1.10", [
+        (_id_payload("A3L-1111111"), ("192.168.1.101", 9527)),
+    ])
+    monkeypatch.setattr(uf, "open_probe_sockets", lambda: [sock])
+    clock = {"now": 0.0}
+    monkeypatch.setattr(uf, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+
+    def fake_select(rlist, _w, _x, _t):
+        clock["now"] += 1.0
+        return ([s for s in rlist if s.responses], [], [])
+
+    monkeypatch.setattr(uf.select, "select", fake_select)
+
+    found = uf.scan_devices(timeout=60, min_scan=8.0, quiet_window=8.0,
+                            probe_interval=1.0)
+
+    assert [d for d, _ in found] == ["A3L-1111111"]
+    # 首轮 t=1 发现设备，静默 8s → 至少到 t=9 才允许收尾
+    assert clock["now"] >= 9.0
+
+
+def test_open_probe_sockets_sets_rcvbuf_and_nonblocking(monkeypatch):
+    created = []
+
+    class _RecorderSocket:
+        def __init__(self):
+            self.opts = []
+            self.blocking = None
+            created.append(self)
+
+        def setsockopt(self, *args):
+            self.opts.append(args)
+
+        def setblocking(self, flag):
+            self.blocking = flag
+
+        def bind(self, _addr):
+            return None
+
+        def getsockname(self):
+            return ("192.168.1.10", 0)
+
+    monkeypatch.setattr(uf, "local_ipv4_addresses", lambda: ["192.168.1.10"])
+    monkeypatch.setattr(uf.socket, "socket", lambda *_a, **_k: _RecorderSocket())
+
+    sockets = uf.open_probe_sockets()
+
+    assert len(sockets) == 1
+    sock = sockets[0]
+    assert (socket.SOL_SOCKET, socket.SO_RCVBUF, uf.PROBE_SOCKET_RCVBUF) in sock.opts
+    assert sock.blocking is False
+
+
+def test_discovery_support_filter_includes_d36_and_aggregate_accepts_q910():
+    from service.device_utils import (
+        is_android_device, is_supported_device, supported_device_types)
+    from config import SUPPORTED_DEV_TYPES
+
+    models = supported_device_types()
+    assert 'D36' in models and 'Q910' in models
+    assert 'B8H' in models and 'B8H' in SUPPORTED_DEV_TYPES
+    assert is_supported_device("D36-ABC1234", "A-B-C-D-H") is True
+    assert is_supported_device("Q910-D26-002B8", "A-B-C-D-H") is True
+    assert is_supported_device("D36-ABC1234", "D36") is True
+    assert is_supported_device("Q910-D26-002B8", "H16") is False
+    assert is_supported_device("XX-00000000", "A-B-C-D-H") is False
+    # B8H：与 B8L 同为安卓机型，聚合/精确筛选都应通过
+    assert is_supported_device("B8H-26-00265", "A-B-C-D-H") is True
+    assert is_supported_device("B8H-26-00265", "B8H") is True
+    assert is_supported_device("B8H-26-00265", "H16") is False
+    assert is_android_device("B8H-26-00265") is True
+
+
+def test_discovery_wait_windows_cover_device_throttle():
+    import config
+
+    assert config.UDP_QUIET_WINDOW >= 8.0
+    assert config.UDP_MIN_SCAN_SECONDS >= 8.0
+    assert config.PROBE_BROADCAST_MOPUP_QUIET == config.UDP_QUIET_WINDOW
+    assert config.PROBE_BROADCAST_MOPUP_MIN_SCAN == config.UDP_MIN_SCAN_SECONDS
+    assert config.BACKGROUND_DISCOVERY_PROBE_SECONDS >= 4.0
+    assert config.BACKGROUND_DISCOVERY_OFFLINE_GRACE >= 8
+
+
 # ---------------------------------------------------------------- 目标解析
 
 def test_parse_ip_spec_single_mixed_and_dedup():
@@ -282,6 +393,24 @@ def test_discovery_thread_formats_lines_by_dev_type():
         ("XX-NA", "192.168.1.8"),
     ])
     assert lines == ["A3L-1A2B3C 192.168.1.5", "A3L-ZZZ 192.168.1.7"]
+
+
+def test_discovery_thread_aggregate_accepts_d36_and_q910():
+    """默认聚合项 A-B-C-D-H 按全部支持型号处理，D36/Q910 不再被误伤。"""
+    from ui.workers.discovery_worker import DiscoveryThread
+
+    thread = DiscoveryThread("A-B-C-D-H")
+    lines = thread._format_lines([  # pylint: disable=protected-access
+        ("A3L-1A2B3C", "192.168.1.5"),
+        ("D36-ABC1234", "192.168.1.6"),
+        ("Q910-D26-002B8", "192.168.1.7"),
+        ("XX-00000000", "192.168.1.8"),
+    ])
+    assert lines == [
+        "A3L-1A2B3C 192.168.1.5",
+        "D36-ABC1234 192.168.1.6",
+        "Q910-D26-002B8 192.168.1.7",
+    ]
 
 
 def test_discovery_thread_reports_found_immediately():

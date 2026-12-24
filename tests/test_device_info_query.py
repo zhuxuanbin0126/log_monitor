@@ -268,30 +268,76 @@ def test_query_device_info_no_extra_get_when_mac_present(monkeypatch):
 
 # ---------------------------------------------------------------- ToolService 接线
 
-def test_build_device_info_linux_only_password(monkeypatch):
-    """Linux 机型：只取密码 + 版本（主版本来自 SSH 版本文件，OTA 恒为 N/A）。"""
-    monkeypatch.setattr(ts, 'query_linux_version', lambda _ip, _pw: '7.11.34.0')
-    info = ts.ToolService._build_device_info('D16-00-0001', '192.168.1.9', 'pwd')
+def test_build_device_info_linux_prefers_protocol(monkeypatch):
+    """Linux 机型：协议 GetDeviceInfo/GetDeviceName/GetEth0Info 优先，无需 SSH。"""
+    monkeypatch.setattr(ts, 'query_linux_device_basics', lambda _ip, **_kw: {
+        'mac_address': 'AA:BB:CC:DD:EE:FF',
+        'device_name': 'HAHA11',
+        'main_version': '7.11.65.1',
+    })
+    monkeypatch.setattr(
+        ts.ssh_service, 'read_linux_mac',
+        lambda *_a, **_k: pytest.fail('协议可用时不应走 SSH 读取 MAC'))
+    monkeypatch.setattr(
+        ts.ssh_service, 'read_linux_device_name',
+        lambda *_a, **_k: pytest.fail('协议可用时不应走 SSH 读取设备名'))
+    info = ts.ToolService._build_device_info('C08L-00-A0920', '192.168.81.110', 'pwd')
     assert info['system_type'] == 'Linux'
     assert info['adb_status'] == '不支持'
     assert info['adb_usb_status'] == '不支持'
-    assert info['mac_address'] == NA
-    assert info['device_name'] == NA
+    assert info['mac_address'] == 'AA:BB:CC:DD:EE:FF'
+    assert info['device_name'] == 'HAHA11'
     assert info['ota_version'] == NA          # Linux 无 OTA 版本
+    assert info['main_version'] == '7.11.65.1'
+
+
+def test_build_device_info_linux_falls_back_to_ssh(monkeypatch):
+    """协议不可用（如 Q910/旧固件）才回落 SSH；取不到时带回阶段提示。"""
+    monkeypatch.setattr(ts, 'query_linux_device_basics', lambda _ip, **_kw: None)
+    monkeypatch.setattr(ts, 'query_linux_version', lambda _ip, _pw: '7.11.34.0')
+    monkeypatch.setattr(ts.ssh_service, 'read_linux_mac',
+                        lambda _ip, _pw: ('AA:BB:CC:DD:EE:FF', ''))
+    monkeypatch.setattr(ts.ssh_service, 'read_linux_device_name',
+                        lambda _ip, _pw: ('HAHA11', ''))
+    info = ts.ToolService._build_device_info('D16-00-0001', '192.168.1.9', 'pwd')
+    assert info['mac_address'] == 'AA:BB:CC:DD:EE:FF'
+    assert info['device_name'] == 'HAHA11'
+    assert info['ota_version'] == NA
     assert info['main_version'] == '7.11.34.0'
 
-
-def test_build_device_info_linux_version_unreachable(monkeypatch):
-    """Linux 机型取不到版本时退回 N/A，不抛异常。"""
     monkeypatch.setattr(ts, 'query_linux_version', lambda _ip, _pw: NA)
+    monkeypatch.setattr(ts.ssh_service, 'read_linux_mac',
+                        lambda _ip, _pw: ('', '固件版本过低'))
+    monkeypatch.setattr(ts.ssh_service, 'read_linux_device_name',
+                        lambda _ip, _pw: ('', 'SSH 执行失败: timeout'))
     info = ts.ToolService._build_device_info('D16-00-0001', '192.168.1.9', 'pwd')
     assert info['main_version'] == NA
     assert info['ota_version'] == NA
+    assert info['mac_address'] == '固件版本过低'
+    assert info['device_name'] == 'SSH 执行失败: timeout'
 
 
-def test_get_version_info_linux_skips_ota_query(monkeypatch):
-    """Linux 分支不再跑 Android 专用的 getprop/dumpsys，只读版本文件。"""
+def test_get_version_info_linux_prefers_protocol_app(monkeypatch):
+    """Linux 主版本优先取 GetDeviceInfo 的 version.app，取不到才回落 SSH 版本文件。"""
     calls = []
+    monkeypatch.setattr(ts, 'query_linux_device_basics',
+                        lambda ip: calls.append(ip) or {'main_version': '7.11.65.1'})
+    monkeypatch.setattr(
+        ts, 'query_linux_version',
+        lambda *_a, **_k: pytest.fail('协议已取到 app 版本，不应再走 SSH'))
+
+    ota_version, main_version = ts.ToolService.get_version_info(
+        'C08L-00-A0920', '192.168.81.110', 'pwd')
+
+    assert ota_version == NA
+    assert main_version == '7.11.65.1'
+    assert calls == ['192.168.81.110']
+
+
+def test_get_version_info_linux_falls_back_to_ssh_file(monkeypatch):
+    """协议不可用时回落读设备端版本文件，不跑 Android 专用 getprop/dumpsys。"""
+    calls = []
+    monkeypatch.setattr(ts, 'query_linux_device_basics', lambda _ip: None)
     monkeypatch.setattr(ts, 'query_linux_version',
                         lambda ip, pw: calls.append((ip, pw)) or '7.10.62.3')
     monkeypatch.setattr(

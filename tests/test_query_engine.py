@@ -109,11 +109,11 @@ def test_query_all_falls_back_per_item(monkeypatch):
     assert "start_count" in service.calls
 
 
-def test_query_all_skips_start_count_for_linux_types(monkeypatch):
+def test_query_all_linux_gets_start_count_from_service(monkeypatch):
     monkeypatch.setattr(qe, "is_protocol_supported", lambda ip: False)
 
     service = FakeMonitorService()
     outcome = qe.query_all(service, "C08L-0001", "1.2.3.4", "pwd", "Linux")
 
-    assert outcome.results["start_count"] == "无法获取"
-    assert "start_count" not in service.calls
+    assert outcome.results["start_count"] == "fallback-start"
+    assert "start_count" in service.calls

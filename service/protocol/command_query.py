@@ -86,14 +86,21 @@ def build_exec_message(command: str, *, start: str = PROTOCOL_EXEC_START,
 
 
 def message_needs_encryption(message: Any) -> bool:
-    """该报文是否必须走加密通道（仅 ``module == "Command"`` 时成立）。"""
+    """该报文是否走加密通道。
+
+    ``module == "Command"`` 时仅 ``ENCRYPTED_METHODS`` 强制加密；
+    ``Set Development`` 优先加密（老固件不支持时由调用方回退明文）。
+    """
     if not isinstance(message, dict):
         return False
-    if message.get("module") != "Command":
-        return False
-    ask = message.get("ask")
-    method = ask.get("method") if isinstance(ask, dict) else None
-    return method in ENCRYPTED_METHODS
+    module = message.get("module")
+    if module == "Command":
+        ask = message.get("ask")
+        method = ask.get("method") if isinstance(ask, dict) else None
+        return method in ENCRYPTED_METHODS
+    if module == "Set":
+        return message.get("tag") == "Development"
+    return False
 
 
 def _to_int(value: Any) -> int:

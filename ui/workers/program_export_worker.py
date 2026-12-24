@@ -73,7 +73,10 @@ class ProgramExportWorker(QThread):
 
 
 class ProgramParseWorker(QThread):
-    """解析单个节目文件（按扩展名分流压缩包 / boo，供对话框按需解析，避免主线程卡顿）。"""
+    """解析单个节目文件（按扩展名分流压缩包 / boo，供对话框按需解析，避免主线程卡顿）。
+
+    压缩包（``.tar.gz``）由 :func:`parse_package` 按包内容自动识别 Android/Linux。
+    """
 
     done = Signal(bool, object, str)
     """``(是否成功, PackageInfo|None, 失败原因)``。"""

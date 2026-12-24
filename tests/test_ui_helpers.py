@@ -27,13 +27,14 @@ def test_presenter_detects_failure():
 
 
 def test_not_applicable_is_not_a_failure():
-    """Linux 设备无播放器概念 → 启动次数「无法获取」不应算查询失败。"""
-    results = {
-        'start_count': '无法获取',
-        'device_time': {'formatted_remote_time': '2026-10-20 12:00:00', 'time_diff': 1},
-    }
-    assert QueryResultPresenter.is_success(results) is True
-    assert QueryResultPresenter.not_applicable_fields(results) == ['start_count']
+    """Linux 设备无播放器概念 → 启动次数「功能不支持/无法获取」不应算查询失败。"""
+    for marker in ('无法获取', '功能不支持'):
+        results = {
+            'start_count': marker,
+            'device_time': {'formatted_remote_time': '2026-10-20 12:00:00', 'time_diff': 1},
+        }
+        assert QueryResultPresenter.is_success(results) is True
+        assert QueryResultPresenter.not_applicable_fields(results) == ['start_count']
     assert QueryResultPresenter.not_applicable_fields({'start_count': '3'}) == []
 
 

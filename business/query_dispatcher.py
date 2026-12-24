@@ -98,6 +98,9 @@ def build_query_dispatch(monitor_service, device_id, ip, password, system_type,
         outcome = query_all(monitor_service, device_id, ip, password, system_type)
         results.update(outcome.results)
         if outcome.switch_success:
+            # 供导出/统计使用的数值列（展示层只读固定键，忽略新增键）
+            results['switch_count'] = outcome.switch_time
+            results['network_count'] = outcome.network_time
             write_switch_csv(switch_log_file, csv_lock, query_count,
                              device_id, outcome.switch_time, outcome.network_time)
 

@@ -26,6 +26,8 @@ device_monitoring_data.json
 device_error.txt
 *.log
 screenshot/
+.update_state/
+result_log/
 
 # ============ IDE / 操作系统 ============
 .idea/

@@ -13,7 +13,9 @@
 设备端打包口径按机型分两种：
 - 安卓（``/data/media/0/MagicPlayer``）：只打 ``PlayTask Resource``（与参考实现一致，
   不含 ``State/input_source``）；
-- Linux（``/root/Box/project``）：打包该目录全部内容（发送流程就是把这个包解在这里）。
+- Linux（``/root/Box/project``）：只打顶层带扩展名的节目文件（``*.boo`` 与
+  ``<md5>.<ext>`` 等，口径对齐工厂 ``importProject.hcase`` 的 ``*.*`` 清理/解压范围），
+  不递归 ``sdk/``、``api/``、``temp/`` 等系统子目录。
 
 导出完成后清理设备端临时包，不留残留。
 """
@@ -23,6 +25,7 @@ import os
 from business.program_package import PROGRAM_ARCHIVE, format_size
 from data_models import OperationResult
 from device_config import get_upgrade_config
+from service import ssh_service
 from service.logging_service import get_logger
 from service.tool_service import ToolService
 
@@ -42,8 +45,10 @@ class ProgramExportService:
         """设备端打包命令（导出核心口径）。"""
         if is_android:
             return f"cd {remote_dir} && rm -f {archive} && tar -zcf {archive} PlayTask Resource"
-        # Linux：--exclude 排除自身，避免 tar 边写边读同一个文件
-        return f"cd {remote_dir} && rm -f {archive} && tar -zcf {archive} --exclude={archive} ."
+        # Linux：只打顶层节目文件（设备目录下还有 sdk/api/temp 等系统子目录）；
+        # --exclude 排除自身，避免 tar 边写边读同一个文件
+        return (f"cd {remote_dir} && rm -f {archive} && "
+                f"tar -zcf {archive} --exclude={archive} *.*")
 
     @staticmethod
     def export_program(device_id: str, ip: str, password: str,
@@ -57,9 +62,23 @@ class ProgramExportService:
 
         remote_dir = config["remote_dir"]
         remote_archive = f"{remote_dir}/{PROGRAM_ARCHIVE}"
+        is_android = ToolService.is_android_device(device_id)
+        opened_ssh = False
+        ssh_ready = is_android
         try:
-            command = ProgramExportService.build_pack_command(
-                remote_dir, ToolService.is_android_device(device_id))
+            # Linux 设备唯一通道是 SSH（基线默认关闭）：导出前按需临时开启，
+            # 结束后恢复关闭，避免用户未手动开 SSH 时导出直接失败。
+            if not is_android:
+                if ssh_service.probe_ssh(ip):
+                    ssh_ready = True
+                else:
+                    opened_ssh = True
+                    ok, message = ssh_service.ensure_ssh_available(ip, device_id)
+                    if not ok:
+                        return OperationResult(
+                            False, error=f"{device_id} 导出节目失败（SSH 通道）: {message}")
+                    ssh_ready = True
+            command = ProgramExportService.build_pack_command(remote_dir, is_android)
             # 节目目录是 0700 属主应用的私有目录 → 必须 root 执行（Android 走 adb(root)）
             stdout, stderr, returncode = ToolService.execute_command(
                 device_id, ip, password, command, ".", prefer_root=True)
@@ -90,8 +109,16 @@ class ProgramExportService:
             return OperationResult(False, error=f"{device_id} 导出节目失败 - {exc}")
         finally:
             # 设备端临时包必须清掉：留着会随下次发送/导出的节目目录混入无关文件
-            try:
-                ToolService.execute_command(
-                    device_id, ip, password, f"rm -f {remote_archive}", ".", prefer_root=True)
-            except Exception:  # pylint: disable=broad-except
-                logger.warning("%s 清理设备端临时包失败: %s", device_id, remote_archive)
+            if ssh_ready:
+                try:
+                    ToolService.execute_command(
+                        device_id, ip, password, f"rm -f {remote_archive}", ".", prefer_root=True)
+                except Exception:  # pylint: disable=broad-except
+                    logger.warning("%s 清理设备端临时包失败: %s", device_id, remote_archive)
+            if opened_ssh:
+                try:
+                    ok, message = ssh_service.set_linux_ssh(ip, False, 0, device_id=device_id)
+                    if not ok:
+                        logger.warning("%s 恢复 SSH 关闭失败: %s", device_id, message)
+                except Exception as exc:  # pylint: disable=broad-except
+                    logger.warning("%s 恢复 SSH 关闭异常: %s", device_id, exc)

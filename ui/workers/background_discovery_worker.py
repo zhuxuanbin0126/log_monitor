@@ -42,11 +42,17 @@ class _ProbeWorker(QThread):
     def __init__(self, probe_seconds: float, interval_seconds: float, parent=None):
         super().__init__(parent)
         self._probe_seconds = probe_seconds
-        self._interval_seconds = interval_seconds
+        self._interval_seconds = max(0.0, float(interval_seconds))
+        self._interval_changed = False
         self._stop = False
 
     def stop(self) -> None:
         self._stop = True
+
+    def set_interval_seconds(self, seconds: float) -> None:
+        """修改心跳间隔（秒）；当前等待期间就按新周期重新计算截止时间。"""
+        self._interval_seconds = max(0.0, float(seconds))
+        self._interval_changed = True
 
     def _should_stop(self) -> bool:
         return self._stop
@@ -63,8 +69,14 @@ class _ProbeWorker(QThread):
                 break
             self.probed.emit(found)
             deadline = time.monotonic() + self._interval_seconds
-            while not self._stop and time.monotonic() < deadline:
-                time.sleep(_STOP_POLL_SECONDS)
+            while not self._stop:
+                now = time.monotonic()
+                if self._interval_changed:
+                    self._interval_changed = False
+                    deadline = now + self._interval_seconds
+                if now >= deadline:
+                    break
+                time.sleep(min(_STOP_POLL_SECONDS, max(0.0, deadline - now)))
 
 
 class BackgroundDiscovery(QObject):
@@ -105,6 +117,16 @@ class BackgroundDiscovery(QObject):
 
     def is_running(self) -> bool:
         return self._worker.isRunning()
+
+    @property
+    def heartbeat_interval_seconds(self) -> float:
+        """当前心跳间隔（秒）。"""
+        return float(self._worker._interval_seconds)  # pylint: disable=protected-access
+
+    def set_heartbeat_interval(self, seconds: float) -> None:
+        """动态调整心跳周期（秒），下一次等待/探测立即采用新周期，无需重启。"""
+        self._worker.set_interval_seconds(seconds)
+        logger.info("后台心跳周期已更新为 %.1f 秒（下一轮生效）", float(seconds))
 
     def start(self) -> None:
         if not self._worker.isRunning():

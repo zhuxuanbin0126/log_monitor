@@ -32,8 +32,8 @@ class BaseWindow(QMainWindow):
         # 设置分割器初始大小
         self.splitter.setSizes([600, 400])
         
-        # 将分割器添加到主布局
-        self.main_layout.addWidget(self.splitter)
+        # 将分割器添加到主布局：拉伸因子 1，剩余纵向空间全部归设备列表/日志分割器
+        self.main_layout.addWidget(self.splitter, 1)
         
     def update_status_bar(self, message):
         """更新状态栏消息"""

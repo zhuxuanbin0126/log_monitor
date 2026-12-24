@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""节目包（``project.tar.gz``）解析：解压 → 定位节目 XML → 结构化节目/素材清单。
+"""节目包（``project.tar.gz``）解析：解压 → 定位节目结构 → 结构化节目/素材清单。
 
 数据来源：设备端节目目录的打包产物（安卓 ``/data/media/0/MagicPlayer``，
-Linux ``/root/Box/project``），包内是 ``PlayTask/``（节目 XML）+ ``Resource/``（素材）。
+Linux ``/root/Box/project``）。安卓包内是 ``PlayTask/``（节目 XML）+ ``Resource/``；
+Linux 包顶层是唯一 ``.boo`` 工程 + ``<md5>.<ext>`` 素材（无 XML）。
 
 实现只用标准库（``tarfile`` + ``xml.etree``），不引入第三方依赖。
-**只解压包内 XML**（节目结构与素材清单都在 XML 里），素材按 tar 成员表清点大小，
-不解压几百 MB 的视频 —— 解析耗时与节目体积无关。
+安卓包**只解压 XML**，素材按 tar 成员表清点大小；Linux 包只解压 ``.boo``，
+素材按成员流式核对大小/md5，不解压大文件到磁盘。
 
 失败按阶段给出原因（:class:`ProgramPackageError.stage`）：打开节目包 / 解压节目包 /
 定位节目 XML / 解析节目 XML / 解析素材清单，不静默吞掉。
@@ -16,6 +17,7 @@ Linux ``/root/Box/project``），包内是 ``PlayTask/``（节目 XML）+ ``Reso
 
 from __future__ import annotations
 
+import hashlib
 import os
 import posixpath
 import shutil
@@ -125,10 +127,19 @@ class AssetRef:
     """本地素材路径（boo 为节目内记录的原始绝对路径，压缩包为空）。"""
     logical_name: str = ""
     """素材逻辑名（FileList.name / boo __FileList__ 的 basename）。"""
+    package_path: str = ""
+    """素材在压缩包内的相对路径（压缩包解析时填充）。"""
+    declared_md5: str = ""
+    """清单/boo 声明的 md5（与 ``md5`` 不一致表示校验不符）。"""
 
     @property
     def filename(self) -> str:
         return posixpath.basename(self.device_path.replace("\\", "/"))
+
+    @property
+    def md5_mismatch(self) -> bool:
+        return bool(self.declared_md5 and self.md5
+                    and self.declared_md5.lower() != self.md5.lower())
 
     @property
     def kind(self) -> str:
@@ -154,6 +165,10 @@ class PackageInfo:
     """节目 XML 原始文本（协议发送时转 PlayTask JSON 复用同一份解析定位结果）。"""
     source_kind: str = "package"
     """输入类型：``package``（压缩包节目文件）/ ``boo``（HDPlayer .boo 节目文件）。"""
+    device_kind: str = ""
+    """设备/包类型：``android`` / ``linux``（单文件 boo 可为空）。"""
+    device_model: str = ""
+    """Linux 包内 boo 根节点的 DeviceModel。"""
 
     @property
     def size_text(self) -> str:
@@ -383,7 +398,7 @@ def _read_file_list(xml_path: str) -> List[Dict[str, str]]:
 # ---------------------------------------------------------------- 主入口
 
 
-def _safe_member_name(name: str) -> bool:
+def is_safe_member_name(name: str) -> bool:
     """成员路径安全校验：拒绝绝对路径、盘符、``..``（防目录穿越）。"""
     normalized = name.replace("\\", "/")
     if normalized.startswith("/") or ":" in normalized.split("/")[0]:
@@ -391,8 +406,169 @@ def _safe_member_name(name: str) -> bool:
     return ".." not in normalized.split("/")
 
 
+def detect_device_kind(source_device: str = "", content_kind: str = "") -> str:
+    """设备/包类型识别：优先设备 ID 前缀 + ``device_info.json``，无法判断按包内容结构。
+
+    Returns:
+        ``"android"`` / ``"linux"`` / ``""``（无法判断）。
+    """
+    device_type = str(source_device or "").strip().split("-")[0]
+    if device_type:
+        try:
+            from device_config import get_system_version
+            version = get_system_version(device_type) or ""
+        except Exception:  # pylint: disable=broad-except
+            version = ""
+        lowered = version.lower()
+        if "linux" in lowered or "常规" in version:
+            return "linux"
+        if "安卓" in version or "android" in lowered:
+            return "android"
+    return content_kind if content_kind in ("android", "linux") else ""
+
+
+def _member_path(name: str) -> str:
+    """成员名统一为正斜杠并去掉前导 ``./``（仅用于内部比较/落盘路径拼接）。"""
+    normalized = name.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized
+
+
+def _is_top_level(name: str) -> bool:
+    return "/" not in name.strip("/")
+
+
+def _extract_member(archive: tarfile.TarFile, member: tarfile.TarInfo,
+                    temp_dir: str) -> str:
+    try:
+        archive.extract(member, temp_dir)
+    except (tarfile.TarError, OSError) as exc:
+        raise ProgramPackageError("解压节目包", f"解压 {member.name} 失败（{exc}）") from exc
+    # 3.11 的 extract() 不返回落盘路径，按成员名自己拼
+    normalized = _member_path(member.name)
+    return os.path.join(temp_dir, *normalized.split("/"))
+
+
+def _parse_android_package(extracted: List[str], program_xml: str, sizes: Dict[str, int],
+                           member_paths: Dict[str, str], info: PackageInfo) -> None:
+    """Android 压缩包：PlayTask XML + Resource/FileList.xml 口径（保持原行为）。"""
+    try:
+        with open(program_xml, "r", encoding="utf-8-sig") as xml_handle:
+            info.program_xml_text = xml_handle.read()
+    except OSError as exc:
+        raise ProgramPackageError("解析节目 XML", f"读取节目 XML 失败（{exc}）") from exc
+
+    width, height, programs, assets, warnings = _read_program_xml(
+        program_xml, sizes.get(posixpath.basename(program_xml), 0))
+    info.program_xml = os.path.basename(program_xml)
+    info.device_kind = detect_device_kind(info.source_device, "android")
+    info.screen_width, info.screen_height = width, height
+    info.programs = programs
+    info.warnings.extend(warnings)
+    if not programs:
+        info.warnings.append("节目 XML 内没有任何节目（Program）节点")
+    if not width or not height:
+        info.warnings.append("节目 XML 缺少分辨率（mWidth/mHeight）")
+
+    for asset in assets:
+        member_name = asset.filename
+        asset.in_package = member_name in sizes
+        asset.size_bytes = sizes.get(member_name)
+        asset.package_path = member_paths.get(member_name, "")
+    info.assets = assets
+    if info.missing_assets:
+        info.warnings.append(f"{len(info.missing_assets)} 个素材在包内不存在（控件引用了未打包的文件）")
+
+    file_list_xml = _pick_file_list_xml(extracted)
+    if file_list_xml is None:
+        info.warnings.append("包内未找到 Resource/FileList.xml（素材 md5 清单缺失）")
+    else:
+        info.file_list = _read_file_list(file_list_xml)
+        _enrich_assets_from_file_list(info.assets, info.file_list)
+
+
+def _parse_linux_package(archive: tarfile.TarFile, top_files: Dict[str, tarfile.TarInfo],
+                         boo_member: tarfile.TarInfo, temp_dir: str,
+                         info: PackageInfo) -> None:
+    """Linux 压缩包：解压顶层唯一 .boo，复用 boo→PlayTask 转换并核对包内素材。"""
+    boo_name = posixpath.basename(_member_path(boo_member.name))
+    if boo_member.size > _XML_MEMBER_MAX_BYTES:
+        raise ProgramPackageError("解析节目 XML",
+                                  f"boo 成员过大（{format_size(boo_member.size)}）: {boo_name}")
+    boo_path = _extract_member(archive, boo_member, temp_dir)
+    asset_members = {
+        posixpath.basename(name): member
+        for name, member in top_files.items()
+        if not name.lower().endswith(".boo")
+    }
+    md5_cache: Dict[str, str] = {}
+
+    def _md5_of(member_name: str, member: tarfile.TarInfo) -> str:
+        if member_name not in md5_cache:
+            try:
+                handle = archive.extractfile(member)
+            except (tarfile.TarError, OSError, KeyError) as exc:
+                raise ProgramPackageError(
+                    "解析素材清单", f"读取素材 {member_name} 失败（{exc}）") from exc
+            if handle is None:
+                raise ProgramPackageError("解析素材清单", f"读取素材 {member_name} 失败")
+            digest = hashlib.md5()
+            try:
+                for block in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(block)
+            except (tarfile.TarError, OSError) as exc:
+                raise ProgramPackageError(
+                    "解析素材清单", f"读取素材 {member_name} 失败（{exc}）") from exc
+            finally:
+                handle.close()
+            md5_cache[member_name] = digest.hexdigest()
+        return md5_cache[member_name]
+
+    def asset_info(name: str, declared_md5: str):
+        member = asset_members.get(name)
+        matched_name = name
+        if member is None:
+            digest = (declared_md5 or "").strip().lower()
+            if len(digest) == 32:
+                for candidate_name, candidate in asset_members.items():
+                    if posixpath.splitext(candidate_name)[0].lower() == digest:
+                        member, matched_name = candidate, candidate_name
+                        break
+        if member is None:
+            return None
+        return matched_name, member.size, _md5_of(matched_name, member)
+
+    try:
+        from business.boo_program import BooProgramError, load_boo
+    except ImportError as exc:  # pragma: no cover - 循环导入保护
+        raise ProgramPackageError("解析节目 XML", f"无法加载 boo 解析器（{exc}）") from exc
+    try:
+        program = load_boo(boo_path, source_device=info.source_device,
+                           package_asset_info=asset_info)
+    except BooProgramError as exc:
+        raise ProgramPackageError("解析节目 XML", f"{boo_name} {exc.message}") from exc
+
+    source = program.info
+    info.source_kind = "package"
+    info.device_kind = detect_device_kind(info.source_device, "linux")
+    info.device_model = source.device_model
+    info.program_xml = boo_name
+    info.screen_width = source.screen_width
+    info.screen_height = source.screen_height
+    info.programs = source.programs
+    info.assets = source.assets
+    info.file_list = source.file_list
+    info.warnings = list(source.warnings)
+    info.program_xml_text = source.program_xml_text
+
+
 def parse_package(path: str, source_device: str = "") -> PackageInfo:
-    """解析节目包，失败抛 :class:`ProgramPackageError`（带阶段）。"""
+    """解析节目包，失败抛 :class:`ProgramPackageError`（带阶段）。
+
+    包内存在 PlayTask XML 时走 Android 口径；否则顶层唯一 ``.boo`` 视为 Linux
+    （常规系列）节目包，解压 boo 并复用 :mod:`business.boo_program` 转换。
+    """
     basic = describe_package(path, source_device)
     if not basic.exists:
         raise ProgramPackageError("打开节目包", f"文件不存在: {path}")
@@ -413,64 +589,48 @@ def parse_package(path: str, source_device: str = "") -> PackageInfo:
                 members = archive.getmembers()
             except (tarfile.TarError, OSError) as exc:
                 raise ProgramPackageError("解压节目包", f"读取包内容失败（{exc}）") from exc
-            sizes = {}
-            xml_members = []
+            sizes: Dict[str, int] = {}
+            member_paths: Dict[str, str] = {}
+            xml_members: List[tarfile.TarInfo] = []
+            top_files: Dict[str, tarfile.TarInfo] = {}
             for member in members:
+                normalized = _member_path(member.name)
+                if not is_safe_member_name(normalized):
+                    raise ProgramPackageError(
+                        "解压节目包", f"包内路径非法（疑似目录穿越）: {member.name}")
                 if not member.isfile():
                     continue
-                if not _safe_member_name(member.name):
-                    raise ProgramPackageError("解压节目包", f"包内路径非法（疑似目录穿越）: {member.name}")
-                sizes[posixpath.basename(member.name)] = member.size
-                if member.name.lower().endswith(".xml"):
+                base = posixpath.basename(normalized)
+                sizes[base] = member.size
+                member_paths.setdefault(base, normalized)
+                if _is_top_level(normalized):
+                    top_files[normalized] = member
+                if normalized.lower().endswith(".xml"):
                     xml_members.append(member)
-            if not xml_members:
-                raise ProgramPackageError("定位节目 XML", "包内没有 XML（节目结构与素材清单都应在 XML 里）")
 
-            # 只落盘 XML：素材按成员表清点大小，不解压大文件
-            extracted: List[str] = []
-            for member in xml_members:
-                try:
-                    archive.extract(member, temp_dir)
-                except (tarfile.TarError, OSError) as exc:
-                    raise ProgramPackageError("解压节目包", f"解压 {member.name} 失败（{exc}）") from exc
-                # 3.11 的 extract() 不返回落盘路径，按成员名自己拼
-                extracted.append(os.path.join(temp_dir, *member.name.replace("\\", "/").split("/")))
+            # 1) 有 PlayTask XML：Android 口径（只落盘 XML，素材按成员表清点大小）
+            extracted = [_extract_member(archive, member, temp_dir) for member in xml_members]
+            program_xml = _pick_program_xml(extracted) if extracted else None
+            if program_xml is not None:
+                _parse_android_package(extracted, program_xml, sizes, member_paths, info)
+                return info
 
-        program_xml = _pick_program_xml(extracted)
-        if program_xml is None:
-            raise ProgramPackageError("定位节目 XML", "包内 XML 均不是节目（PlayTask）结构")
-        try:
-            with open(program_xml, "r", encoding="utf-8-sig") as xml_handle:
-                info.program_xml_text = xml_handle.read()
-        except OSError as exc:
-            raise ProgramPackageError("解析节目 XML", f"读取节目 XML 失败（{exc}）") from exc
-
-        width, height, programs, assets, warnings = _read_program_xml(program_xml, sizes.get(
-            posixpath.basename(program_xml), 0))
-        info.program_xml = os.path.basename(program_xml)
-        info.screen_width, info.screen_height = width, height
-        info.programs = programs
-        info.warnings.extend(warnings)
-        if not programs:
-            info.warnings.append("节目 XML 内没有任何节目（Program）节点")
-        if not width or not height:
-            info.warnings.append("节目 XML 缺少分辨率（mWidth/mHeight）")
-
-        for asset in assets:
-            member_name = asset.filename
-            asset.in_package = member_name in sizes
-            asset.size_bytes = sizes.get(member_name)
-        info.assets = assets
-        if info.missing_assets:
-            info.warnings.append(f"{len(info.missing_assets)} 个素材在包内不存在（控件引用了未打包的文件）")
-
-        file_list_xml = _pick_file_list_xml(extracted)
-        if file_list_xml is None:
-            info.warnings.append("包内未找到 Resource/FileList.xml（素材 md5 清单缺失）")
-        else:
-            info.file_list = _read_file_list(file_list_xml)
-            _enrich_assets_from_file_list(info.assets, info.file_list)
-        return info
+            # 2) 无 PlayTask XML：顶层唯一 .boo + md5 素材 → Linux 节目包
+            boo_members = [member for name, member in top_files.items()
+                           if name.lower().endswith(".boo")]
+            if len(boo_members) > 1:
+                names = "、".join(posixpath.basename(_member_path(m.name))
+                                  for m in boo_members[:5])
+                raise ProgramPackageError("定位节目 XML",
+                                          f"包内存在多个 .boo 工程文件: {names}")
+            if len(boo_members) == 1:
+                _parse_linux_package(archive, top_files, boo_members[0], temp_dir, info)
+                return info
+            if xml_members:
+                raise ProgramPackageError("定位节目 XML", "包内 XML 均不是节目（PlayTask）结构")
+            raise ProgramPackageError(
+                "定位节目 XML",
+                "包内没有 PlayTask XML，也不是 Linux 节目包（顶层唯一 .boo + md5 素材）")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
 
@@ -532,7 +692,7 @@ def extract_resources(path: str, dest_dir: str) -> Dict[str, str]:
                 if not member.isfile():
                     continue
                 normalized = member.name.replace("\\", "/")
-                if not _safe_member_name(normalized):
+                if not is_safe_member_name(normalized):
                     raise ProgramPackageError("解压节目包", f"包内路径非法（疑似目录穿越）: {member.name}")
                 if not normalized.lower().startswith("resource/"):
                     continue

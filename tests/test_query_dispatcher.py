@@ -93,3 +93,85 @@ def test_clean_and_output_log():
     dispatch["output_log"]()
     assert "已清除" in results["clean_switch"]
     assert "日志已导出" in results["output_log"]
+
+
+def test_all_query_exposes_numeric_counts(monkeypatch):
+    import business.query_dispatcher as dispatcher_module
+    from service.query_engine import AllQueryOutcome
+
+    outcome = AllQueryOutcome(
+        results={
+            "device_time": {"formatted_remote_time": "2026-10-19 10:00:00", "time_diff": 5},
+            "boot_time": {"formatted_uptime": "1天2时"},
+            "start_count": "3",
+            "sum_switch": "H16-00-0001 当前开关机次数为：10 网络开关机次数为：4",
+        },
+        switch_time=10,
+        network_time=4,
+        switch_success=True,
+    )
+    monkeypatch.setattr(dispatcher_module, "query_all", lambda *args, **kwargs: outcome)
+    results = {}
+    buffer = io.StringIO()
+    count = [0]
+    dispatch = _dispatch(results, switch_log_file=buffer, query_count=count,
+                         csv_lock=threading.Lock())
+
+    dispatch["all"]()
+
+    assert results["switch_count"] == 10
+    assert results["network_count"] == 4
+    assert buffer.getvalue() == "H16-00-0001,10,4\n"
+    assert count[0] == 1
+
+
+def test_all_query_without_counts_omits_numeric_keys(monkeypatch):
+    import business.query_dispatcher as dispatcher_module
+    from service.query_engine import AllQueryOutcome
+
+    outcome = AllQueryOutcome(results={"sum_switch": "获取失败"}, switch_success=False)
+    monkeypatch.setattr(dispatcher_module, "query_all", lambda *args, **kwargs: outcome)
+    results = {}
+    dispatch = _dispatch(results)
+
+    dispatch["all"]()
+
+    assert "switch_count" not in results
+    assert "network_count" not in results
+    assert results["sum_switch"] == "获取失败"
+
+
+def test_linux_start_count_queries_via_monitor():
+    """Linux 启动次数走设备取数（内部经协议确保 SSH 后执行脚本），不再固定不支持。"""
+    results = {}
+    dispatch = build_query_dispatch(
+        FakeMonitorService(), "C08L-00-A0920", "192.168.81.110", "pwd", "Linux", results)
+
+    dispatch["start_count"]()
+
+    assert results["start_count"] == "3"
+
+
+def test_linux_query_all_keeps_engine_start_count(monkeypatch):
+    import business.query_dispatcher as dispatcher_module
+    from service.query_engine import AllQueryOutcome
+
+    outcome = AllQueryOutcome(
+        results={
+            "device_time": {"formatted_remote_time": "2026-10-19 10:00:00", "time_diff": 1},
+            "boot_time": {"formatted_uptime": "1天2时"},
+            "start_count": "12",
+            "sum_switch": "C08L-00-A0920 当前开关机次数为：1 网络开关机次数为：0",
+        },
+        switch_time=1, network_time=0, switch_success=True,
+    )
+    monkeypatch.setattr(dispatcher_module, "query_all", lambda *args, **kwargs: outcome)
+    results = {}
+    dispatch = build_query_dispatch(
+        FakeMonitorService(), "C08L-00-A0920", "192.168.81.110", "pwd", "Linux", results)
+
+    dispatch["all"]()
+
+    assert results["start_count"] == "12"
+    assert results["switch_count"] == 1
+    assert results["network_count"] == 0

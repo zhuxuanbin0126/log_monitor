@@ -32,6 +32,11 @@ def get_adb_usb_status(device_id):
     classification = ADBDeviceManager.classify_device(device_id)
     return '不支持' if classification == 'linux' else '未知'
 
+
+def get_ssh_status(device_id):
+    """根据设备 ID 返回 SSH 状态的默认值（回读前统一显示「未知」）。"""
+    return '未知'
+
 class DeviceListView(QWidget):
     """设备列表视图类，负责设备列表的显示和管理"""
     # 定义信号
@@ -68,6 +73,7 @@ class DeviceListView(QWidget):
             (8, "系统类型"),
             (9, "网络ADB"),
             (10, "有线ADB"),
+            (11, "SSH"),
         ]
         
         for col_index, col_name in optional_columns:
@@ -96,7 +102,7 @@ class DeviceListView(QWidget):
         
     def create_device_table(self, parent_layout):
         """创建设备表格"""
-        col_list = ["选择", "设备ID", "IP地址", "主版本", "OTA版本", "MAC地址", "设备密码", "设备名称", "系统类型", "网络ADB", "有线ADB"]
+        col_list = ["选择", "设备ID", "IP地址", "主版本", "OTA版本", "MAC地址", "设备密码", "设备名称", "系统类型", "网络ADB", "有线ADB", "SSH"]
         self.device_table = QTableWidget()
         self.device_table.setColumnCount(len(col_list))
         self.device_table.setHorizontalHeaderLabels(col_list)
@@ -251,9 +257,16 @@ class DeviceListView(QWidget):
         adb_usb_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
         self.device_table.setItem(row, 10, adb_usb_item)
 
+        # SSH：回读的设备 SSH 开启状态（默认隐藏列，见底部「列显示」选项）
+        ssh_status = device_info.get('ssh_status') or get_ssh_status(device_id)
+        ssh_item = QTableWidgetItem(ssh_status)
+        ssh_item.setFlags(Qt.ItemFlag.ItemIsEnabled | Qt.ItemFlag.ItemIsSelectable)
+        self.device_table.setItem(row, 11, ssh_item)
+
         # 同步回写内存数据
         self.devices[row]['adb_status'] = adb_status
         self.devices[row]['adb_usb_status'] = adb_usb_status
+        self.devices[row]['ssh_status'] = ssh_status
             
     def on_device_selected(self, row, column):
         """设备被选择时的处理"""
@@ -403,8 +416,8 @@ class DeviceListView(QWidget):
         # 显示列：0(选择), 1(设备ID), 2(IP地址), 3(主版本), 4(OTA版本)
         visible_columns = [0, 1, 2, 3, 4]
         
-        # 隐藏列：5(MAC地址), 6(设备密码), 7(设备名称), 8(系统类型), 9(网络ADB), 10(有线ADB)
-        hidden_columns = [5, 6, 7, 8, 9, 10]
+        # 隐藏列：5(MAC地址), 6(设备密码), 7(设备名称), 8(系统类型), 9(网络ADB), 10(有线ADB), 11(SSH)
+        hidden_columns = [5, 6, 7, 8, 9, 10, 11]
         
         # 设置列的显示状态
         for col in range(self.device_table.columnCount()):
@@ -439,6 +452,7 @@ class DeviceListView(QWidget):
                     'system_type': 8,
                     'adb_status': 9,
                     'adb_usb_status': 10,
+                    'ssh_status': 11,
                 }
                 if field in col_map:
                     item = QTableWidgetItem(str(value) if value is not None else 'N/A')

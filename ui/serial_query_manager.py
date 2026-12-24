@@ -3,12 +3,15 @@ import socket
 import threading
 
 from service.tool_service import ToolService
+from service import ssh_service
 from service.adb_service import ADBService
 from service.adb_device_manager import ADBDeviceManager
 from service.batch_dispatch import run_windowed
+from service.comm_settings import is_channel_enabled
 from service.device_utils import is_android_device
 from service.logging_service import get_logger
 from service.protocol import get_device_status
+from service.protocol.set_query import ADB_MODE_BOTH, ADB_TIMER_TEMP_MS
 from service.task_control import GLOBAL_TASK
 from config import (
     DEVICE_PROBE_TIMEOUT, LEGACY_QUERY_MAX_WORKERS, LINUX_SSH_MAX_WORKERS,
@@ -98,6 +101,12 @@ class SerialQueryManager(QThread):
     文件推送（``count_init`` / ``upgrade_program``）、日志导出（``output_log``）、
     清理（``clean_switch``）仍依赖 adb/SSH，故不在此列。
     """
+
+    SSH_REQUIRED_TYPES = frozenset({"output_log", "clean_switch", "count_init"})
+    """Android 机型上仍可能回落到 SSH 的任务：派发前做 SSH 预检（失败不阻断其它通道）。"""
+
+    LINUX_PROTOCOL_ONLY_TYPES = frozenset({"time"})
+    """Linux 可完全走 9527 协议、无需 SSH 预检的任务类型（GetTimeInfo）。"""
 
     # 保存活跃的设备信息刷新线程引用，防止被 GC 销毁导致 QThread 崩溃
     _active_refreshers = set()
@@ -247,7 +256,20 @@ class SerialQueryManager(QThread):
             self._set_state(self.STATE_CONNECTING, device_id)
             GLOBAL_TASK.set_current(f"{device_id} ({ip})")
 
-            if not self._probe_device(device_id, ip):
+            if not is_android_device(device_id) and self.query_type in self.LINUX_PROTOCOL_ONLY_TYPES:
+                pass        # Linux 协议可取全的任务：不探测/开启 SSH
+            elif not is_android_device(device_id):
+                # 常规系列（Linux）：SSH 是唯一通道 —— 探测/提示都要明确，不能静默失败
+                proceed, ssh_notice = self._ensure_ssh_before_dispatch(device_id, ip)
+                if ssh_notice:
+                    self.state_signal.emit(device_id, ssh_notice)
+                if not proceed:
+                    with counter_lock:
+                        self.offline_devices.append(device_info)
+                        completed[0] += 1
+                    _bump_progress()
+                    return device_id
+            elif not self._probe_device(device_id, ip):
                 # 离线：不 mark_done，设备保留在未完成清单里（可续跑）
                 with counter_lock:
                     self.offline_devices.append(device_info)
@@ -257,6 +279,11 @@ class SerialQueryManager(QThread):
                             device_id, ip)
                 _bump_progress()
                 return device_id
+            else:
+                # Android：SSH 依赖任务先探测/协议临时开启 SSH；失败只告警，不阻断协议/ADB
+                _, ssh_notice = self._ensure_ssh_before_dispatch(device_id, ip)
+                if ssh_notice:
+                    self.state_signal.emit(device_id, ssh_notice)
 
             try:
                 self._process_single_device(device_id, ip, password, system_type,
@@ -288,7 +315,13 @@ class SerialQueryManager(QThread):
         掉电或网线松动的设备通常直接 ``Connection refused``/超时，
         用 0.8s 超时即可判定，避免后续协议+ADB+SSH 各自等满超时（单台十几秒）。
         """
-        ports = (22,) if not is_android_device(device_id) else (PROTOCOL_PORT, 5555, 22)
+        if not is_android_device(device_id):
+            ports = (22,)
+        elif is_channel_enabled(device_id):
+            ports = (PROTOCOL_PORT, 5555, 22)
+        else:
+            # 通信管理关闭 10001 后不再探测 Android 协议端口
+            ports = (5555, 22)
         for port in ports:
             try:
                 with socket.create_connection((ip, port), timeout=DEVICE_PROBE_TIMEOUT):
@@ -307,11 +340,52 @@ class SerialQueryManager(QThread):
             return False
         if not is_android_device(device_id):
             return False
+        if not is_channel_enabled(device_id):
+            logger.info("[任务管理器] %s 已在通信管理关闭 10001（Android）监听，改走 adb/SSH", device_id)
+            return False
         try:
             return get_device_status(ip) is not None
         except Exception as exc:  # pylint: disable=broad-except
             logger.debug("[任务管理器] 协议支持面判定失败 %s: %s", ip, exc)
             return False
+
+    def _ensure_ssh_before_dispatch(self, device_id, ip):
+        """派发前 SSH 预检；返回 ``(是否继续, 需上报到 UI 的状态文案或 None)``。
+
+        - 常规系列（Linux）：SSH 是唯一通道，TCP 22 不可达时明确提示人工开启并停止本台；
+        - Android：仅 :attr:`SSH_REQUIRED_TYPES` 任务预检，探测不可用时尝试协议临时开启，
+          失败只告警不阻断（协议/ADB 仍可用）。
+        """
+        if is_android_device(device_id) and self.query_type not in self.SSH_REQUIRED_TYPES:
+            return True, None
+        if not is_channel_enabled(device_id):
+            # 通信管理关闭了对应协议通道：不再尝试经协议临时开启 SSH，只做 22 端口探测
+            if ssh_service.probe_ssh(ip):
+                return True, None
+            port = "10001（Android）" if is_android_device(device_id) else "9527（Linux）"
+            message = (f"设备 {device_id} ({ip}) SSH 不可用，且通信管理中已关闭 "
+                       f"{port} 监听，无法协议开启 SSH，请人工开启 SSH 后重试")
+            if is_android_device(device_id):
+                logger.warning("[任务管理器] %s", message)
+                return True, f"SSH:{message}"
+            logger.warning("[任务管理器] %s", message)
+            return False, f"SSH:{message}"
+        try:
+            ssh_ok, ssh_msg = ssh_service.ensure_ssh_available(ip, device_id)
+        except Exception as exc:  # pylint: disable=broad-except
+            ssh_ok, ssh_msg = False, f"设备 {device_id} ({ip}) SSH 预检异常: {exc}"
+        if is_android_device(device_id):
+            if ssh_ok:
+                if "已通过协议" in ssh_msg:
+                    logger.info("[任务管理器] %s", ssh_msg)
+                    return True, f"SSH:{ssh_msg}"
+                return True, None
+            logger.warning("[任务管理器] %s", ssh_msg)
+            return True, f"SSH:{ssh_msg}"
+        if ssh_ok:
+            return True, None
+        logger.warning("[任务管理器] %s", ssh_msg)
+        return False, f"SSH:{ssh_msg}"
 
     def _process_single_device(self, device_id, ip, password, system_type, needs_adb=False):
         """处理单个设备的完整查询流程。
@@ -342,8 +416,11 @@ class SerialQueryManager(QThread):
                 # Android 设备：检测/开启网络 ADB（仅协议不可用时才需要）
                 self._set_state(self.STATE_CONNECTING, device_id)
                 prev_status = ADBDeviceManager.get_cached_status(device_id)
-                logger.info("[任务管理器] %s 协议不可用，尝试确保网络 ADB 已开启", device_id)
-                adb_ok, serial = ADBDeviceManager.ensure_adb_connected(ip, password, device_id)
+                logger.info("[任务管理器] %s 协议不可用，尝试开启临时 ADB（%sms，%s）",
+                            device_id, ADB_TIMER_TEMP_MS, ADB_MODE_BOTH)
+                adb_ok, serial = ADBDeviceManager.ensure_adb_connected(
+                    ip, password, device_id,
+                    timer_ms=ADB_TIMER_TEMP_MS, adb_mode=ADB_MODE_BOTH)
                 # 通知 UI 更新 ADB 状态
                 self.state_signal.emit(device_id, f"ADB:{'开启' if adb_ok else '未开启'}")
                 if adb_ok and prev_status != '开启':
@@ -366,9 +443,14 @@ class SerialQueryManager(QThread):
                 query_count=self.query_count,
                 csv_lock=self._csv_lock,
             )
-            # 「查询全部信息」交由执行引擎一次编排；其余类型仍走单项 handler
+            # 「查询全部信息」交由执行引擎一次编排；其余类型仍走单项 handler。
+            # Android 关闭 10001 监听时改走逐项 legacy handler（避免 query_all 内部直连协议）。
             if self.query_type == "all":
-                dispatch["all"]()
+                if is_android_device(device_id) and not is_channel_enabled(device_id):
+                    for key in ("time", "boot_time", "start_count", "sum_switch"):
+                        dispatch[key]()
+                else:
+                    dispatch["all"]()
             else:
                 dispatch[self.query_type]()
 

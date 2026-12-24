@@ -11,11 +11,10 @@
 下游 ``GetDeviceInfoManager`` 无需改动即可继续补全设备详细信息。
 """
 
-import re
-
 from PySide6.QtCore import QThread, Signal
 
-from config import UDP_SCAN_TIMEOUT, supported_dev_types
+from config import UDP_SCAN_TIMEOUT
+from service.device_utils import device_filter_reason, is_supported_device
 from service.discovery import scan_devices, scan_targets
 from service.discovery.manual_finder import format_target_spec_hint
 from service.logging_service import get_logger
@@ -74,7 +73,12 @@ class DiscoveryThread(QThread):
                 return
 
             lines = self._format_lines(pairs)
-            self.progress_signal.emit(f"发现 {len(lines)} 台设备")
+            filtered = len(pairs) - len(lines)
+            if filtered > 0:
+                self.progress_signal.emit(
+                    f"发现 {len(pairs)} 台设备，其中 {filtered} 台型号被过滤（共 {len(lines)} 台可用）")
+            else:
+                self.progress_signal.emit(f"发现 {len(lines)} 台设备")
             self.raw_list_signal.emit(lines)
         except ValueError as exc:
             # 手动找卡的目标 IP 规范非法：给出明确文案 + 完整填写范例，不算致命错误
@@ -89,15 +93,22 @@ class DiscoveryThread(QThread):
             self.finished_signal.emit()
 
     def _format_lines(self, pairs) -> list:
-        """把 ``(device_id, ip)`` 列表按设备类型过滤并格式化为旧约定的行。"""
-        pattern = self.dev_type.replace('-', '|')
-        regex = re.compile(f'^({pattern})')
+        """把 ``(device_id, ip)`` 列表按统一口径过滤并格式化为旧约定的行。
+
+        被过滤的设备逐台打 INFO 并在汇总行列出数量：现场可直接对照
+        “发现数（UDP 原始应答）/ 通过数 / 入表数”定位是没发现还是被过滤。
+        """
         lines = []
+        filtered = []
         for device_id, ip in pairs:
-            head = device_id.split('-')[0]
-            if head not in supported_dev_types and device_id not in supported_dev_types:
-                continue
-            if not regex.match(device_id):
+            if not is_supported_device(device_id, self.dev_type):
+                reason = device_filter_reason(device_id, self.dev_type)
+                filtered.append((device_id, reason))
+                logger.info("忽略设备 %s（%s）", device_id, reason)
                 continue
             lines.append(f"{device_id} {ip}")
+        if filtered:
+            detail = "、".join(f"{dev}({reason})" for dev, reason in filtered)
+            logger.info("找卡统计：发现 %s 台，其中 %s 台被过滤：%s",
+                        len(pairs), len(filtered), detail)
         return lines

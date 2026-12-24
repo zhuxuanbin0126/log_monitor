@@ -30,10 +30,10 @@
   curl.exe -sS -D- -o NUL http://192.168.1.23:8082/feed/manifest.json          # 200 + Accept-Ranges: bytes (Server: nginx)
   curl.exe -sS -D- -o NUL -H "Range: bytes=0-99" http://192.168.1.23:8082/feed/manifest.json   # 206 + Content-Range
   ```
-- 下载直链（当前版本 `1.0.7.1`）：
-  - 安装版（推荐）：`http://192.168.1.23:8082/installers/log_monitor-1.0.7.1-setup.exe`
-  - 绿色版 ZIP：`http://192.168.1.23:8082/installers/log_monitor_1.0.7.1_win64.zip`
-  - 增量包：`http://192.168.1.23:8082/patches/1.0.7.0__1.0.7.1.zip`
+- 下载直链（当前版本 `1.0.7.2`）：
+  - 安装版（推荐）：`http://192.168.1.23:8082/installers/log_monitor-1.0.7.2-setup.exe`
+  - 绿色版 ZIP：`http://192.168.1.23:8082/installers/log_monitor_1.0.7.2_win64.zip`
+  - 增量包：`http://192.168.1.23:8082/patches/1.0.7.1__1.0.7.2.zip`
 - 可选升级为系统级 root nginx（需要你在终端执行 sudo）：把 `bin/nginx-log-monitor.conf` 的 server 段拷进
   `/etc/nginx/conf.d/log-monitor-feed.conf`，先停掉 xuanbin 的 nginx 并删除 crontab 行，再 `sudo nginx -t && sudo nginx -s reload`。
 
@@ -93,7 +93,7 @@
   公钥在服务器 `xuanbin` 的 `~/.ssh/authorized_keys`（注释 `log-monitor-release`）；
   本机 `~/.ssh/config` 的 `Host 192.168.1.23` 段指定 User xuanbin 与该 IdentityFile。
 - 注意：push 只带已提交历史；当前 deploy/ 下的脚本与测试需按正常流程 commit 后才会进入 server 源码存档。
-  源码存档已推送 `main`（当前 1.0.7.1 提交）与全部本地 tag。
+  源码存档已推送 `main`（当前 1.0.7.2 提交）与全部本地 tag。
 
 ## 6. 首次部署 / 恢复
 
@@ -110,15 +110,15 @@ bash /data/dept/testwork/log_monitor/bin/bootstrap_server.sh   # 建目录/初�
 
 - 客户端模块 `business/update/`（零 Qt、仅标准库 + 已有 cryptography）：启动检查并后台下载变化文件、Range 断点续传、
   sha256 校验、磁盘预检、journal 应用与失败回滚、异常中断恢复、可选 Ed25519 验签与 `X-Feed-Token`；
-  菜单「帮助 → 检查更新...」可手动检查。更新在下次启动最早处（`main.py` 调 `apply_pending_update`）应用，重启生效。
+  1.0.7.2 起移除「帮助 → 检查更新...」手动入口，改为启动后自动检查并后台下载（失败静默）。更新在下次启动最早处（`main.py` 调 `apply_pending_update`）应用，重启生效。
 - 本地配置 `.update_state/update-settings.json`（属禁覆盖层），环境变量前缀 `LOG_MONITOR_UPDATE_*`。
 - 安装版 `installer/build_installer.py` + `installer/log_monitor.iss`（Inno Setup 6）：
   ```powershell
-  .venv\Scripts\python.exe installer\build_installer.py   # 产物 temp_work\_installer_out\log_monitor-1.0.7.1-setup.exe
+  .venv\Scripts\python.exe installer\build_installer.py   # 产物 temp_work\_installer_out\log_monitor-1.0.7.2-setup.exe
   ```
   用户级安装到 `%LOCALAPPDATA%\Programs\log_monitor`（保证程序目录可写以支撑增量更新），含开始菜单/桌面快捷方式与卸载项；
   卸载仅按可执行文件路径归属停止本安装目录进程，并询问是否删除 `output/` 等运行数据（`/DELETEDATA=1` 强制删、`/KEEPDATA=1` 强制保留）。
-- 发布时带安装版：`python deploy/publish_to_server.py --setup-exe temp_work\_installer_out\log_monitor-1.0.7.1-setup.exe`。
+- 发布时带安装版：`python deploy/publish_to_server.py --setup-exe temp_work\_installer_out\log_monitor-1.0.7.2-setup.exe`。
 
 ## 8. 已验证 / 未覆盖
 

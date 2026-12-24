@@ -17,7 +17,10 @@ QUERY_TYPE_TEXT = {
 QUERY_OPERATION_TYPES = {"all", "time", "boot_time", "start_count", "sum_switch"}
 
 NOT_APPLICABLE_MARK = "无法获取"
-"""「不适用」标记：Linux 设备无 MagicPlayer 播放器概念 → 启动次数恒为此值。
+"""「不适用」旧标记（兼容历史结果）。"""
+
+NOT_APPLICABLE_MARKS = ("无法获取", "功能不支持")
+"""「不适用」标记：Linux 设备无 MagicPlayer 播放器概念 → 启动次数恒为「功能不支持」。
 
 它**不是失败**：设备本身就不具备该能力，硬算作查询失败会把 C16L 之类误判为「查询失败」。
 """
@@ -51,7 +54,7 @@ class QueryResultPresenter:
                     return False
                 continue
             if isinstance(value, str):
-                if NOT_APPLICABLE_MARK in value:
+                if any(mark in value for mark in NOT_APPLICABLE_MARKS):
                     continue                     # 不适用：设备本就不具备该能力
                 if any(mark in value for mark in FAILURE_MARKS):
                     return False
@@ -61,7 +64,8 @@ class QueryResultPresenter:
     def not_applicable_fields(results: dict) -> list:
         """返回结果中「不适用」的字段名（如 Linux 设备的 ``start_count``）。"""
         return [key for key, value in results.items()
-                if isinstance(value, str) and NOT_APPLICABLE_MARK in value]
+                if isinstance(value, str)
+                and any(mark in value for mark in NOT_APPLICABLE_MARKS)]
 
     def present(self, device_id: str, results: dict) -> bool:
         """输出单设备结果，返回是否成功。"""
@@ -99,8 +103,10 @@ class QueryResultPresenter:
             self._log("警告: 设备时间与系统时间偏差超过120秒", is_warning=True)
 
     def _present_start_count(self, start_count) -> None:
-        if start_count == NOT_APPLICABLE_MARK:
-            self._log("播放器启动次数: 无法获取（不适用：该机型无 MagicPlayer 播放器，不计入查询失败）")
+        if isinstance(start_count, str) and any(
+                mark in start_count for mark in NOT_APPLICABLE_MARKS):
+            self._log(f"播放器启动次数: {start_count}"
+                      "（不适用：该机型无 MagicPlayer 播放器，不计入查询失败）")
             return
         self._log(f"播放器启动次数: {start_count}")
         try:

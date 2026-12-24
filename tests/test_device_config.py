@@ -30,6 +30,17 @@ def test_unknown_model_returns_none():
     assert get_chip_model('NOT-EXIST') == ''
 
 
+def test_b8h_attributes_follow_b8l():
+    b8l = get_device_config('B8L')
+    b8h = get_device_config('B8H')
+    assert b8h is not None
+    assert b8h['型号'] == 'B8H'
+    assert {key: value for key, value in b8h.items() if key != '型号'} == {
+        key: value for key, value in b8l.items() if key != '型号'}
+    assert get_chip_model('B8H') == 'RK3568'
+    assert get_system_version('B8H') == '安卓 11'
+
+
 def test_init_grouped_configs_cover_all_devices():
     devices = ['D16', 'C08L', 'A3L']
     groups = get_init_grouped_configs(devices)
