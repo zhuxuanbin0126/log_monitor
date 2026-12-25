@@ -166,6 +166,8 @@ def test_publish_helper_collects_entries_without_pycache(tmp_path):
     (source / "tools" / "__pycache__" / "b.cpython-311.pyc").write_bytes(b"pyc")
     (source / "stale.pyc").write_bytes(b"pyc")
     (source / "log_monitor_1.0.7.0_win64.zip").write_bytes(b"zip")
+    (source / "setup.exe").write_bytes(b"setup")
+    (source / "CHECKSUMS.txt").write_text("legacy", encoding="utf-8")
 
     files, installers = publisher.collect_entries(source)
     assert [arc for _, arc in files] == ["a.txt", "tools/b.py"]

@@ -117,10 +117,16 @@ if [[ -d "$INSTALLERS" ]]; then
   if [[ -f "$INSTALLERS/$TARGET_SETUP" ]]; then
     ln -sfn "../$TARGET_SETUP" "$INSTALLERS/latest/setup.exe"
     log "latest setup -> $TARGET_SETUP"
+  else
+    rm -f "$INSTALLERS/latest/setup.exe"
+    log "latest setup 无 $TARGET_SETUP，已移除"
   fi
   if [[ -f "$INSTALLERS/$TARGET_ZIP" ]]; then
     ln -sfn "../$TARGET_ZIP" "$INSTALLERS/latest/log_monitor_win64.zip"
     log "latest zip -> $TARGET_ZIP"
+  else
+    rm -f "$INSTALLERS/latest/log_monitor_win64.zip"
+    log "latest zip 无 $TARGET_ZIP，已移除"
   fi
 fi
 printf 'rolled back to %s (was %s)\n' "$TARGET" "$CURRENT"

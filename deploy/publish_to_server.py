@@ -41,6 +41,8 @@ VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:\.\d+)?$")
 CONFIG_VERSION_RE = re.compile(r"^VERSION\s*=\s*['\"]([^'\"]+)['\"]", re.MULTILINE)
 EXCLUDE_DIRS = {"__pycache__", ".pytest_cache"}
 EXCLUDE_SUFFIXES = {".pyc", ".pyo"}
+#: 发布树根下遗留的安装包/校验文件不得混入在线更新文件树（安装包单独进 installers/）。
+EXCLUDE_ROOT_NAMES = {"setup.exe", "CHECKSUMS.txt"}
 #: 下载页固定「最新」入口：installers/latest/<固定名> -> ../<版本化文件名>，发版时自动重指，回滚由 rollback.sh 重指。
 LATEST_DIR = "installers/latest"
 LATEST_ZIP_NAME = "log_monitor_win64.zip"
@@ -73,6 +75,8 @@ def collect_entries(source: Path):
             continue
         if path.suffix.lower() in EXCLUDE_SUFFIXES:
             continue
+        if len(rel.parts) == 1 and path.name in EXCLUDE_ROOT_NAMES:
+            continue
         if len(rel.parts) == 1 and path.suffix.lower() == ".zip":
             installers.append((path, rel.as_posix()))
             continue
@@ -80,6 +84,13 @@ def collect_entries(source: Path):
     if not files:
         raise PublishError(f"源目录没有可发布文件：{source}")
     return files, installers
+
+
+def default_setup_exe(version: str):
+    """未显式传 --setup-exe 时，自动使用 installer 默认输出目录里的当前版本安装包。"""
+    candidate = (REPO_ROOT / "temp_work" / "_installer_out"
+                 / f"log_monitor-{version}-setup.exe")
+    return candidate if candidate.is_file() else None
 
 
 def build_tar_gz(entries) -> bytes:
@@ -204,7 +215,9 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="发布 log_monitor 版本到 192.168.1.23 内部分发服务")
     parser.add_argument("--version", default="", help="版本号（默认取 config.py VERSION）")
     parser.add_argument("--source", default=str(REPO_ROOT / "release"), help="本地发布树（默认 release/）")
-    parser.add_argument("--setup-exe", default="", help="Inno Setup 安装版 setup.exe 路径，上传到 installers/")
+    parser.add_argument(
+        "--setup-exe", default="",
+        help="Inno Setup 安装版 setup.exe 路径，上传到 installers/（缺省自动查找 temp_work/_installer_out/log_monitor-<version>-setup.exe）")
     parser.add_argument("--base", default="", help="基线版本或 none；默认取服务器 state/current")
     parser.add_argument("--no-patch", action="store_true", help="不产出 patches/<base>__<version>.zip")
     parser.add_argument("--force", action="store_true", help="允许覆盖已发布的同版本号（同版重发须显式给 --base）")
@@ -281,7 +294,7 @@ def main(argv=None) -> int:
     if args.force:
         publish_cmd += " --force"
 
-    setup_exe = Path(args.setup_exe).resolve() if args.setup_exe else None
+    setup_exe = Path(args.setup_exe).resolve() if args.setup_exe else default_setup_exe(version)
     if setup_exe is not None and not setup_exe.is_file():
         raise PublishError(f"--setup-exe 文件不存在：{setup_exe}")
     if args.dry_run:
