@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import os
 import re
 import shutil
@@ -26,6 +27,25 @@ DEFAULT_OUT_DIR = ROOT / "temp_work" / "_installer_out"
 ISCC_TIMEOUT_S = 600
 WINGET_HINT = "winget install --id JRSoftware.InnoSetup -e --source winget"
 VERSION_RE = re.compile(r"^VERSION\s*=\s*['\"]([^'\"]+)['\"]", re.MULTILINE)
+
+
+def ensure_utf8_stdio() -> None:
+    """非 UTF-8 控制台（如 Windows CI 的 cp1252）下也保证中文输出不抛异常。"""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+                continue
+            except (AttributeError, OSError, ValueError):
+                pass
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            setattr(sys, name, io.TextIOWrapper(
+                buffer, encoding="utf-8", errors="replace", line_buffering=True))
 
 
 def read_version() -> str:
@@ -79,6 +99,7 @@ def ensure_iss_bom() -> None:
 
 
 def main(argv=None) -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="构建 log_monitor 安装版 setup.exe（Inno Setup）")
     parser.add_argument("--zip", default="", help="发布 zip 路径（缺省 release/log_monitor_<version>_win64.zip）")
     parser.add_argument("--out-dir", default=str(DEFAULT_OUT_DIR), help="setup.exe 输出目录")

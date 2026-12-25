@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
@@ -51,6 +52,25 @@ OPENSSL_TIMEOUT_S = 120
 #: 发布脚本写在 releases/<ver>/ 根、本身不属于清单的两个文件；对已发布树重算清单时必须跳过，
 #: 否则它们会被算进 changes，客户端会去下载一个不存在的 payload。
 RELEASE_ROOT_SKIP = frozenset({"manifest.json", "manifest.json.sig"})
+
+
+def ensure_utf8_stdio() -> None:
+    """非 UTF-8 控制台（如 Windows CI 的 cp1252）下也保证中文输出不抛异常。"""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+                continue
+            except (AttributeError, OSError, ValueError):
+                pass
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            setattr(sys, name, io.TextIOWrapper(
+                buffer, encoding="utf-8", errors="replace", line_buffering=True))
 
 
 class ReleaseScriptError(Exception):
@@ -288,6 +308,7 @@ def run(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    ensure_utf8_stdio()
     args = build_parser().parse_args(argv)
     try:
         return run(args)

@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import http.server
+import io
 import mimetypes
 import os
 import re
@@ -209,7 +210,27 @@ def describe_port_holder(port: int) -> str:
     return f"端口 {port} 绑定失败，但 ss 未列出占用者（可能是瞬时竞争，重试一次）"
 
 
+def ensure_utf8_stdio() -> None:
+    """非 UTF-8 控制台（如 Windows CI 的 cp1252）下也保证中文输出不抛异常。"""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+                continue
+            except (AttributeError, OSError, ValueError):
+                pass
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            setattr(sys, name, io.TextIOWrapper(
+                buffer, encoding="utf-8", errors="replace", line_buffering=True))
+
+
 def main(argv=None) -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(prog="feed_server.py", description="log_monitor 只读 feed 服务（支持 Range 与 Token）")
     parser.add_argument("--root", default=DEFAULT_ROOT, help="发布根（默认 %(default)s）")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)

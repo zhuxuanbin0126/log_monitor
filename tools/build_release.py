@@ -11,6 +11,7 @@
 
 import argparse
 import hashlib
+import io
 import re
 import shutil
 import subprocess
@@ -42,6 +43,25 @@ RUNTIME_ITEMS = [
     "设备监控系统操作手册.md",
     "设备监控系统操作手册.pdf",
 ]
+
+
+def ensure_utf8_stdio() -> None:
+    """非 UTF-8 控制台（如 Windows CI 的 cp1252）下也保证中文输出不抛异常。"""
+    for name in ("stdout", "stderr"):
+        stream = getattr(sys, name, None)
+        if stream is None:
+            continue
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+                continue
+            except (AttributeError, OSError, ValueError):
+                pass
+        buffer = getattr(stream, "buffer", None)
+        if buffer is not None:
+            setattr(sys, name, io.TextIOWrapper(
+                buffer, encoding="utf-8", errors="replace", line_buffering=True))
 
 
 def get_config_version() -> str:
@@ -152,6 +172,7 @@ def make_zip(version: str) -> Path:
 
 
 def main() -> int:
+    ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="log_monitor 发布构建")
     parser.add_argument("--check-only", action="store_true", help="只校验版本一致性")
     parser.add_argument("--skip-build", action="store_true", help="跳过 PyInstaller")

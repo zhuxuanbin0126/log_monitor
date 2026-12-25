@@ -13,6 +13,9 @@ jobs:
   build:
     runs-on: windows-latest
     timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v4
       - name: Set up Python 3.11
@@ -26,9 +29,13 @@ jobs:
           pip install -r requirements.txt
           pip install pyinstaller
       - name: Verify version consistency
-        run: python tools/build_release.py --check-only
+        run: |
+          chcp 65001 | Out-Null
+          python tools/build_release.py --check-only
       - name: Build release
-        run: python tools/build_release.py
+        run: |
+          chcp 65001 | Out-Null
+          python tools/build_release.py
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

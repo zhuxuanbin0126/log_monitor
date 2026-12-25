@@ -1879,7 +1879,7 @@ class MainWindow(BaseWindow):
         self.clear_history_worker = ClearHistoryWorker(plan, self)
         self.clear_history_worker.item_done.connect(self.on_clear_history_item)
         self.clear_history_worker.finished_signal.connect(self.on_clear_history_finished)
-        self.clear_history_worker.finished.connect(self.clear_history_worker.deleteLater)
+        self.clear_history_worker.finished.connect(self._on_clear_history_worker_finished)
         self.clear_history_worker.start()
         self.control_panel.set_task_running(True)
         self._set_task_status(f"任务：清理历史数据中（{summary['items']} 个条目）")
@@ -1914,6 +1914,14 @@ class MainWindow(BaseWindow):
                  or (self.monitor_thread and self.monitor_thread.isRunning())))
         if not self._any_task_running():
             self._set_task_status("任务：空闲")
+
+    def _on_clear_history_worker_finished(self):
+        """清理线程退出后先清空引用再 deleteLater，避免关窗访问已析构对象。"""
+        worker = self.sender() or self.clear_history_worker
+        if self.clear_history_worker is worker:
+            self.clear_history_worker = None
+        if worker is not None:
+            worker.deleteLater()
 
     def closeEvent(self, event):
         """
@@ -1994,8 +2002,13 @@ class MainWindow(BaseWindow):
                     worker.wait()
             except Exception:  # pylint: disable=broad-except
                 pass
-        if self._update_worker and self._update_worker.isRunning():
-            self._update_worker.wait()
+        worker, self._update_worker = self._update_worker, None
+        if worker is not None:
+            try:
+                if worker.isRunning():
+                    worker.wait()
+            except RuntimeError:
+                pass  # 线程对象已析构：无可等待
         # 所有可能占用 SSH 连接池的 worker 都退出后再关闭共享连接池
         try:
             from service import ssh_service
@@ -2705,8 +2718,16 @@ class MainWindow(BaseWindow):
         self._update_worker = worker
         worker.result_ready.connect(self._on_startup_update_result)
         worker.failed.connect(self._on_startup_update_failed)
-        worker.finished.connect(worker.deleteLater)
+        worker.finished.connect(self._on_update_worker_finished)
         worker.start()
+
+    def _on_update_worker_finished(self):
+        """更新检查线程退出后先清空引用再 deleteLater，避免关窗访问已析构对象。"""
+        worker = self.sender() or self._update_worker
+        if self._update_worker is worker:
+            self._update_worker = None
+        if worker is not None:
+            worker.deleteLater()
 
     def _on_startup_update_failed(self, message):
         """更新检查线程异常：静默处理（不弹窗、不改状态栏），只写运行日志。"""
