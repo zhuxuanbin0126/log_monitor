@@ -128,7 +128,11 @@ class FakeDevice:
                 conn.sendall(_frame(pt.FT_UPLOAD_BEGIN_ACK, struct.pack("<H", 0)))
                 for _ in range(file_count):
                     self._handle_one_file(conn)
+                # 心跳应答是异步的，可能晚于文件 EOF 才到达，跳过后再等 0x80fe
                 mtype, _h, _body = self._read_frame(conn)
+                while mtype == pt.FT_HEARTBEAT_REPLY:
+                    self.heartbeat_replies += 1
+                    mtype, _h, _body = self._read_frame(conn)
                 assert mtype == pt.FT_UPLOAD_END, f"期望 0x80fe，实际 0x{mtype:04X}"
                 conn.sendall(_frame(pt.FT_SESSION_END, struct.pack("<H", 0)))
             # 进度上报与最终业务回复共用 0x2104：先发一条 Task report 验证客户端能跳过
