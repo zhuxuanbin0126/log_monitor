@@ -116,19 +116,20 @@ class ResultDisplayView(QWidget):
         QMessageBox.information(None, '提示', f'日志导出成功\n导出位置：{path}',QMessageBox.StandardButton.Ok)
         self.log(f"日志导出成功,导出位置：{path}")
 
-    def log(self, message, is_error=False, is_warning=False, stamp=False):
+    def log(self, message, is_error=False, is_warning=False, stamp=True):
         """追加一行日志：错误(红)/警告(橙)/正常(黑)。
 
         颜色**逐行显式写入**（不复用 ``setTextColor`` 的全局格式状态）：
         旧写法会受上一行颜色或用户选区影响，导致「上线/下线」这类正常日志
-        偶尔被染成红色。``stamp=True`` 时在行首加系统时间。
+        偶尔被染成红色。``stamp=True``（默认）时在行首加系统时间。
         """
         from PySide6.QtGui import QColor, QTextBlockFormat, QTextCharFormat
         from PySide6.QtGui import QTextCursor
 
-        text = message
+        text = str(message)
         if stamp:
-            text = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] {message}"
+            prefix = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] "
+            text = "\n".join(prefix + line for line in text.split("\n"))
 
         color = QColor('black')
         if is_error:

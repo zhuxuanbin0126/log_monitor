@@ -10,11 +10,13 @@
 from PySide6.QtCore import QThread, Signal
 
 import os
+import time
 
 from business.boo_program import BooProgramError, is_boo_file, parse_boo_package
 from business.program_export_service import ProgramExportService
 from business.program_package import ProgramPackageError, PackageInfo, format_size, parse_package
 from service.logging_service import get_logger
+from ..format_utils import format_duration
 
 logger = get_logger(__name__)
 
@@ -26,6 +28,10 @@ class ProgramExportWorker(QThread):
     """阶段提示（写入结果区）。"""
     item_done = Signal(str, bool, str)
     """``(设备ID, 是否成功, 文案)``，每台一条。"""
+    progress_count = Signal(int, int)
+    """``(已处理台数, 总台数)``：成功+失败均计入已处理。"""
+    device_elapsed = Signal(str, float)
+    """``(设备ID, 单台耗时秒)``。"""
     finished_all = Signal(object)
     """``List[PackageInfo]``：导出且解析成功的节目包（可能为空）。"""
 
@@ -43,31 +49,50 @@ class ProgramExportWorker(QThread):
     def should_stop(self) -> bool:
         return self._should_stop
 
+    @property
+    def was_stopped(self) -> bool:
+        """是否因「中断任务」提前结束（供 UI 标注已中断）。"""
+        return self._should_stop
+
     def run(self) -> None:
         parsed: list = []
+        total = len(self._devices)
+        done = 0
         for device_id, ip, password in self._devices:
             if self._should_stop:
                 self.progress.emit("已中断：剩余设备未导出")
                 break
-            self.progress.emit(f"[{device_id}] 设备端打包节目 ...")
-            result = ProgramExportService.export_program(device_id, ip, password, self._export_base)
-            if not result.success:
-                self.item_done.emit(device_id, False, result.error or "导出失败")
-                continue
-
-            local_file = result.data
-            size = format_size(os.path.getsize(local_file))
-            self.item_done.emit(device_id, True, f"{device_id} 节目已导出: {local_file}（{size}）")
-
-            self.progress.emit(f"[{device_id}] 解析节目包（结构与素材清单）...")
+            started = time.monotonic()
+            pending: list = []
             try:
-                parsed.append(parse_package(local_file, source_device=device_id))
-            except ProgramPackageError as exc:
-                self.item_done.emit(
-                    device_id, False, f"{device_id} 节目包已导出但{exc.stage}失败: {exc.message}")
-            except Exception as exc:  # pylint: disable=broad-except
-                logger.exception("[节目导出] %s 解析异常", device_id)
-                self.item_done.emit(device_id, False, f"{device_id} 节目包解析异常: {exc}")
+                self.progress.emit(f"[{device_id}] 设备端打包节目 ...")
+                result = ProgramExportService.export_program(device_id, ip, password, self._export_base)
+                if not result.success:
+                    pending.append((device_id, False, result.error or "导出失败"))
+                else:
+                    local_file = result.data
+                    size = format_size(os.path.getsize(local_file))
+                    pending.append(
+                        (device_id, True, f"{device_id} 节目已导出: {local_file}（{size}）"))
+
+                    self.progress.emit(f"[{device_id}] 解析节目包（结构与素材清单）...")
+                    try:
+                        parsed.append(parse_package(local_file, source_device=device_id))
+                    except ProgramPackageError as exc:
+                        pending.append((
+                            device_id, False,
+                            f"{device_id} 节目包已导出但{exc.stage}失败: {exc.message}"))
+                    except Exception as exc:  # pylint: disable=broad-except
+                        logger.exception("[节目导出] %s 解析异常", device_id)
+                        pending.append((device_id, False, f"{device_id} 节目包解析异常: {exc}"))
+            finally:
+                elapsed = time.monotonic() - started
+                logger.info("[节目导出] %s 处理结束，耗时 %s", device_id, format_duration(elapsed))
+                done += 1
+                self.device_elapsed.emit(device_id, elapsed)
+                for args in pending:
+                    self.item_done.emit(*args)
+                self.progress_count.emit(done, total)
 
         self.finished_all.emit(parsed)
 

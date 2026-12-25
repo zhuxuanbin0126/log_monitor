@@ -7,13 +7,18 @@
 协作式中断：不再派发新设备，已在跑的当台收尾后保留结果。
 """
 
+import re
 import threading
+import time
 
 from PySide6.QtCore import QThread, Signal
 
 from business.device_monitor_service import (
     DeviceMonitorService, check_devices_first_time,
 )
+from ..format_utils import format_duration
+
+_DEVICE_ID_RE = re.compile(r"^设备\s+(\S+)\s*\(")
 
 
 class MonitorFirstCheckWorker(QThread):
@@ -48,14 +53,54 @@ class MonitorFirstCheckWorker(QThread):
     def run(self) -> None:
         total = len(self._devices)
         try:
-            monitor_service = DeviceMonitorService(self._dev_type)
+            base_service = DeviceMonitorService
+
+            class _TimedService(base_service):
+                """记录每台设备实际检查耗时（只读本地计时，不改业务逻辑）。"""
+
+                def __init__(self, dev_type):
+                    super().__init__(dev_type)
+                    self.elapsed = {}
+                    self._elapsed_lock = threading.Lock()
+
+                def check_device_status(self, device_id, *args, **kwargs):
+                    started = time.monotonic()
+                    try:
+                        return super().check_device_status(device_id, *args, **kwargs)
+                    finally:
+                        with self._elapsed_lock:
+                            self.elapsed[device_id] = time.monotonic() - started
+
+                def capture_screenshot(self, device_id, *args, **kwargs):
+                    started = time.monotonic()
+                    try:
+                        return super().capture_screenshot(device_id, *args, **kwargs)
+                    finally:
+                        with self._elapsed_lock:
+                            self.elapsed[device_id] = (
+                                self.elapsed.get(device_id, 0.0)
+                                + time.monotonic() - started)
+
+            monitor_service = _TimedService(self._dev_type)
+
+            def _emit_log(message):
+                """单设备日志把耗时并入同一行，避免额外刷屏。"""
+                match = _DEVICE_ID_RE.match(message)
+                elapsed = None
+                if match:
+                    with monitor_service._elapsed_lock:  # pylint: disable=protected-access
+                        elapsed = monitor_service.elapsed.get(match.group(1))
+                if elapsed is not None:
+                    message = f"{message}（耗时 {format_duration(elapsed)}）"
+                self.log_signal.emit(message)
+
             result = check_devices_first_time(
                 self._devices, monitor_service,
                 self._monitor_time, self._monitor_boot, self._monitor_start_count,
                 self._capture_screenshot, self._screenshot_path,
                 should_stop=self._stop_event.is_set,
                 on_progress=self.progress_signal.emit,
-                on_log=self.log_signal.emit,
+                on_log=_emit_log,
             )
         except Exception as exc:  # pylint: disable=broad-except
             # 兜底：线程本身异常也要发 finished_signal，避免 GUI 永远等不到收尾

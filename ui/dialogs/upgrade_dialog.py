@@ -259,9 +259,15 @@ class UpgradeConfirmDialog(QDialog):
             return
         worker = ProgramParseWorker(path, self.source_devices.get(dev_type, ""), self)
         worker.done.connect(self._on_parsed)
-        worker.finished.connect(lambda w=worker: self._release_parse_worker(w))
+        worker.finished.connect(self._on_parse_worker_finished)
         self._parse_workers.add(worker)
         worker.start()
+
+    def _on_parse_worker_finished(self):
+        """解析线程真正退出后（built-in finished 队列回调）在主线程回收。"""
+        worker = self.sender()
+        if worker is not None:
+            self._release_parse_worker(worker)
 
     def _on_parsed(self, ok, info, error):
         if not ok:
@@ -276,7 +282,7 @@ class UpgradeConfirmDialog(QDialog):
     def closeEvent(self, event):  # noqa: N802 (Qt 命名)
         """关闭前等在途解析线程收尾（不强杀线程）。"""
         for worker in list(self._parse_workers):
-            worker.wait(3000)
+            worker.wait()
         super().closeEvent(event)
 
     # ---------------------------------------------------------------- 确认

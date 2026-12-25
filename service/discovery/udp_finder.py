@@ -60,6 +60,8 @@ _MIN_DEVICE_ID_LENGTH = 8
 PROBE_SOCKET_RCVBUF = 1 << 20
 # 每轮 select 后单 socket 最多排空包数（防止极端洪泛饿死主循环）
 MAX_DRAIN_PACKETS = 256
+# select 单次等待上限（秒）：只影响取消响应速度（stop() 最多等这么久），不改变探测重发节拍
+_SELECT_POLL_SECONDS = 0.1
 
 
 def _primary_ipv4_address() -> Optional[str]:
@@ -296,8 +298,9 @@ def scan_devices(timeout: float = UDP_SCAN_TIMEOUT, port: int = UDP_DISCOVERY_PO
                 break
 
             # 等待任一网卡 socket 可读（超时即进入下一轮重发）
-            readable, _, _ = select.select(
-                sockets, [], [], min(probe_interval, max(0.05, timeout - elapsed)))
+            wait_seconds = min(probe_interval, max(0.05, timeout - elapsed),
+                               _SELECT_POLL_SECONDS)
+            readable, _, _ = select.select(sockets, [], [], wait_seconds)
             for sock in readable:
                 if _drain_socket(sock, discovered, on_device, verbose=verbose) > 0:
                     last_found = time.monotonic()
@@ -351,8 +354,9 @@ def probe_presence(duration: float = 2.0, port: int = UDP_DISCOVERY_PORT,
             if now >= next_probe:
                 send_probe_round(sockets, port)
                 next_probe = now + probe_interval
-            readable, _, _ = select.select(
-                sockets, [], [], min(probe_interval, max(0.05, duration - elapsed)))
+            wait_seconds = min(probe_interval, max(0.05, duration - elapsed),
+                               _SELECT_POLL_SECONDS)
+            readable, _, _ = select.select(sockets, [], [], wait_seconds)
             for sock in readable:
                 _drain_socket(sock, discovered, on_device, verbose=verbose)
     finally:

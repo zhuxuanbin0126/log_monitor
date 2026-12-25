@@ -37,7 +37,7 @@ _STOP_POLL_SECONDS = 0.1
 class _ProbeWorker(QThread):
     """探测线程：循环「一轮有界探测 → 上报 → 睡眠间隔」，直到 stop()。"""
 
-    probed = Signal(list)
+    probed = Signal(int, list)
 
     def __init__(self, probe_seconds: float, interval_seconds: float, parent=None):
         super().__init__(parent)
@@ -45,6 +45,12 @@ class _ProbeWorker(QThread):
         self._interval_seconds = max(0.0, float(interval_seconds))
         self._interval_changed = False
         self._stop = False
+        self._epoch = 0
+
+    def arm(self, epoch: int) -> None:
+        """（重新）开始前重置停止标志并记录本次运行代次。"""
+        self._stop = False
+        self._epoch = int(epoch)
 
     def stop(self) -> None:
         self._stop = True
@@ -58,6 +64,7 @@ class _ProbeWorker(QThread):
         return self._stop
 
     def run(self) -> None:
+        epoch = self._epoch
         while not self._stop:
             try:
                 found = probe_presence(duration=self._probe_seconds,
@@ -67,7 +74,7 @@ class _ProbeWorker(QThread):
                 found = []
             if self._stop:
                 break
-            self.probed.emit(found)
+            self.probed.emit(epoch, found)
             deadline = time.monotonic() + self._interval_seconds
             while not self._stop:
                 now = time.monotonic()
@@ -96,8 +103,9 @@ class BackgroundDiscovery(QObject):
                          else offline_grace)
         self._tracker = PresenceTracker(offline_grace=offline_grace)
         self._worker = _ProbeWorker(probe_seconds, interval_ms / 1000.0, self)
-        self._worker.probed.connect(self._on_probed)
+        self._worker.probed.connect(self._on_probed_result)
         self._accept = None
+        self._epoch = 0
 
     def set_filter(self, accept) -> None:
         """设置设备过滤谓词 ``accept(device_id) -> bool``（与找卡/表格同口径）。
@@ -130,16 +138,25 @@ class BackgroundDiscovery(QObject):
 
     def start(self) -> None:
         if not self._worker.isRunning():
+            self._epoch += 1
+            self._worker.arm(self._epoch)
             logger.info("后台心跳找卡已启动（探测 %.1fs/轮，间隔 %sms）",
                         self._worker._probe_seconds,  # pylint: disable=protected-access
                         self._worker._interval_seconds * 1000)  # pylint: disable=protected-access
             self._worker.start()
 
     def stop(self) -> None:
+        self._epoch += 1                 # 作废已投递到主线程的旧探测结果
         if self._worker.isRunning():
             self._worker.stop()
-            self._worker.wait(3000)
+            self._worker.wait()
             logger.info("后台心跳找卡已停止")
+
+    def _on_probed_result(self, epoch, found) -> None:
+        """只接受当前运行代次的探测结果（停止/重启瞬间的过期结果直接丢弃）。"""
+        if epoch != self._epoch or not self._worker.isRunning():
+            return
+        self._on_probed(found)
 
     def _on_probed(self, found) -> None:
         """主线程侧：按同口径过滤 → 记录一轮结果 → **仅在有变化时**上报。

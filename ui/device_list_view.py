@@ -48,6 +48,7 @@ class DeviceListView(QWidget):
         self.devices = []  # 存储设备信息字典的列表
         self.selected_devices = set()
         self.selected_devices_info = []
+        self._bulk_column_update = False
         self.init_ui()
         
     def init_ui(self):
@@ -62,6 +63,12 @@ class DeviceListView(QWidget):
         column_control_layout = QHBoxLayout()
         column_control_layout.addWidget(QLabel("列显示:"))
         
+        # 一键显示/隐藏全部可选列（再次点击取消全选）
+        self.show_all_columns_check = QCheckBox("全部显示")
+        self.show_all_columns_check.setToolTip("一键显示全部可选列；取消勾选则隐藏全部可选列")
+        self.show_all_columns_check.checkStateChanged.connect(self.on_toggle_all_columns)
+        column_control_layout.addWidget(self.show_all_columns_check)
+
         # 可选显示列的按钮
         self.column_checkboxes = {}
         optional_columns = [
@@ -82,6 +89,7 @@ class DeviceListView(QWidget):
             checkbox.checkStateChanged.connect(lambda state, idx=col_index: self.toggle_column_visibility(idx, state))
             self.column_checkboxes[col_index] = checkbox
             column_control_layout.addWidget(checkbox)
+        self._sync_show_all_state()
         
         column_control_layout.addStretch()
         device_list_layout.addLayout(column_control_layout)
@@ -425,6 +433,11 @@ class DeviceListView(QWidget):
                 self.device_table.setColumnHidden(col, False)
             else:
                 self.device_table.setColumnHidden(col, True)
+        for col, checkbox in getattr(self, "column_checkboxes", {}).items():
+            blocked = checkbox.blockSignals(True)
+            checkbox.setChecked(col in visible_columns)
+            checkbox.blockSignals(blocked)
+        self._sync_show_all_state()
                 
     def toggle_column_visibility(self, column_index, state):
         """切换列的显示状态"""
@@ -437,6 +450,34 @@ class DeviceListView(QWidget):
             self.device_table.setColumnHidden(column_index, False)
         else:
             self.device_table.setColumnHidden(column_index, True)
+        self._sync_show_all_state()
+
+    def on_toggle_all_columns(self, state):
+        """「全部显示」：一键勾选/取消全部可选列，默认隐藏列也随之显示或隐藏。"""
+        checked = state == Qt.CheckState.Checked
+        self._bulk_column_update = True
+        try:
+            for column_index, checkbox in self.column_checkboxes.items():
+                if checkbox.isChecked() != checked:
+                    checkbox.setChecked(checked)
+                self.device_table.setColumnHidden(column_index, not checked)
+        finally:
+            self._bulk_column_update = False
+
+    def _sync_show_all_state(self):
+        """让「全部显示」反映所有可选列是否已全部勾选（不触发递归信号）。"""
+        if getattr(self, "_bulk_column_update", False):
+            return
+        checkbox = getattr(self, "show_all_columns_check", None)
+        checkboxes = getattr(self, "column_checkboxes", None)
+        if checkbox is None or not checkboxes:
+            return
+        all_checked = all(box.isChecked() for box in checkboxes.values())
+        if checkbox.isChecked() == all_checked:
+            return
+        blocked = checkbox.blockSignals(True)
+        checkbox.setChecked(all_checked)
+        checkbox.blockSignals(blocked)
 
     def update_device_info_field(self, device_id, field, value):
         """更新指定设备的某个字段，并刷新对应单元格"""

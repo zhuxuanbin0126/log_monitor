@@ -11,7 +11,7 @@
 ├── feed/        manifest.json（当前版本清单）、changes_<ver>.json（增量清单）、releases.json（历史版本索引）
 ├── releases/    <version>/ 每个版本的完整文件树（历史版本永久保留，回滚不删）
 ├── patches/     <base>__<version>.zip 只含 added+changed 文件的增量包
-├── installers/  基线全量安装包（当前 log_monitor_1.0.7.0_win64.zip）
+├── installers/  各版本安装包（setup.exe / 绿色版 zip）；latest/ 为指向当前版本的固定入口软链
 ├── source/      log_monitor.git —— bare git 仓库，项目源码存档（main + tags，经 git push 更新）
 ├── state/       current / previous 当前版本与回滚目标
 ├── logs/        publish.log / feed.log / feed_server.pid
@@ -30,10 +30,18 @@
   curl.exe -sS -D- -o NUL http://192.168.1.23:8082/feed/manifest.json          # 200 + Accept-Ranges: bytes (Server: nginx)
   curl.exe -sS -D- -o NUL -H "Range: bytes=0-99" http://192.168.1.23:8082/feed/manifest.json   # 206 + Content-Range
   ```
-- 下载直链（feed 当前发布物 `1.0.7.2`；`1.0.7.4` 本轮仅源码/文档发版，未重新打包 exe）：
-  - 安装版（推荐）：`http://192.168.1.23:8082/installers/log_monitor-1.0.7.2-setup.exe`
-  - 绿色版 ZIP：`http://192.168.1.23:8082/installers/log_monitor_1.0.7.2_win64.zip`
-  - 增量包：`http://192.168.1.23:8082/patches/1.0.7.1__1.0.7.2.zip`
+- 下载直链（feed 当前发布物 `1.0.7.5`；旧版本文件继续保留在 `installers/` 便于回滚）：
+  - **最新安装版（推荐，固定入口）**：`http://192.168.1.23:8082/installers/latest/setup.exe` → `log_monitor-1.0.7.5-setup.exe`
+  - **最新绿色版 ZIP（固定入口）**：`http://192.168.1.23:8082/installers/latest/log_monitor_win64.zip` → `log_monitor_1.0.7.5_win64.zip`
+  - 版本化直链：`http://192.168.1.23:8082/installers/log_monitor-1.0.7.5-setup.exe`、`http://192.168.1.23:8082/installers/log_monitor_1.0.7.5_win64.zip`
+  - 增量包：`http://192.168.1.23:8082/patches/1.0.7.4__1.0.7.5.zip`（另提供 `1.0.7.1__1.0.7.5.zip`、`1.0.7.2__1.0.7.5.zip`）
+- 「最新」下载路径维护：`installers/latest/` 是普通目录，内含两个软链 `setup.exe`、`log_monitor_win64.zip`，分别指向 `../log_monitor-<ver>-setup.exe` 与 `../log_monitor_<ver>_win64.zip`。
+  nginx 配置只映射 `installers/` 目录，**不含版本号**；`deploy/publish_to_server.py` 发布时自动 `ln -sfn` 重指这两个软链，`rollback.sh` 回滚 feed 时按目标版本同名安装包同步重指。
+  **以后发版无需修改 nginx 配置，也不用改任何硬编码版本号**：按第 4 节执行 `build_release.py` → `build_installer.py` → `publish_to_server.py --setup-exe ...`（务必带 `--setup-exe`；未带时脚本会移除 `latest/setup.exe`，避免指向旧版）。
+  手动回滚下载入口示例（旧版本文件仍在 `installers/` 时）：
+  ```bash
+  ssh xuanbin@192.168.1.23 "ln -sfn ../log_monitor-1.0.7.4-setup.exe /data/dept/testwork/log_monitor/installers/latest/setup.exe && ln -sfn ../log_monitor_1.0.7.4_win64.zip /data/dept/testwork/log_monitor/installers/latest/log_monitor_win64.zip"
+  ```
 - 可选升级为系统级 root nginx（需要你在终端执行 sudo）：把 `bin/nginx-log-monitor.conf` 的 server 段拷进
   `/etc/nginx/conf.d/log-monitor-feed.conf`，先停掉 xuanbin 的 nginx 并删除 crontab 行，再 `sudo nginx -t && sudo nginx -s reload`。
 
@@ -47,13 +55,15 @@
 | 增量包 | `http://192.168.1.23:8082/patches/<base>__<version>.zip` |
 | 历史版本索引 | `http://192.168.1.23:8082/feed/releases.json` |
 | 基线安装包 | `http://192.168.1.23:8082/installers/log_monitor_<version>_win64.zip` |
+| 最新安装版 | `http://192.168.1.23:8082/installers/latest/setup.exe` |
+| 最新绿色版 | `http://192.168.1.23:8082/installers/latest/log_monitor_win64.zip` |
 
 - `manifest.json`：`schema:1, app:"log_monitor", version, generated_at, file_count, files[{path,size,sha256}], patch?`。
-- 客户端增量流程：读 manifest → 与本地文件 size/sha256 比对（或读 `changes_<version>.json` 的 added/changed/removed）→ 只下载变化文件 → 校验 sha256。
+- 客户端增量流程：读 manifest → 与本地文件 size/sha256 比对（或读 `changes_<version>.json` 的 added/changed/removed）→ 只下载变化文件 → 校验 sha256 → 重启时应用。
 - 只读服务只放行 `feed/ releases/ patches/ installers/` 四个顶层目录；`source/ bin/ state/ logs/ temp/` 与目录列表一律 404。
 - 支持 `HEAD`、`Range`（206/416）；可选 `--token-file` 启用 `X-Feed-Token`（当前未启用，与参考项目 8081 现状一致）。
-- 当前 **log_monitor 客户端尚未接入更新器**：本部署提供在线/增量更新所需的服务端清单与文件分发；
-  发布新版本不会自动让已分发客户端升级，客户端接入是后续独立工作。
+- 客户端自 1.0.7.1 起已接入 `business/update/` 更新器（1.0.7.2 起启动自动检查并后台下载，重启应用生效）：
+  发布新版本并翻转 `feed/manifest.json` 后，旧客户端下次启动自动检查并升级。
 
 ## 4. 发布新版本（版本发放）
 
@@ -62,21 +72,26 @@
 .venv\Scripts\python.exe tools\build_release.py --check-only
 # 2) 重新构建 release/（exe + 文档 + tools + SHA256SUMS.txt + zip）
 .venv\Scripts\python.exe tools\build_release.py
-# 3) 发布到 192.168.1.23（自动取服务器 state/current 作基线 -> 生成 changes + patch -> verify_feed -> HTTP 核对）
-.venv\Scripts\python.exe deploy\publish_to_server.py --dry-run   # 先看清单
-.venv\Scripts\python.exe deploy\publish_to_server.py
+# 3) 构建安装版（输出 temp_work\_installer_out\log_monitor-<ver>-setup.exe）
+.venv\Scripts\python.exe installer\build_installer.py
+# 4) 发布到 192.168.1.23（自动取服务器 state/current 作基线 -> 生成 changes + patch -> 更新 latest 软链 -> verify_feed -> HTTP 核对）
+.venv\Scripts\python.exe deploy\publish_to_server.py --setup-exe temp_work\_installer_out\log_monitor-0.0.0-setup.exe --dry-run   # 先看清单
+.venv\Scripts\python.exe deploy\publish_to_server.py --setup-exe temp_work\_installer_out\log_monitor-0.0.0-setup.exe
 ```
 
-- 脚本：`deploy/publish_to_server.py`。上传 `release/`（自动排除 `__pycache__`、`*.pyc`、顶层 zip），
+- 脚本：`deploy/publish_to_server.py`。上传 `release/`（自动排除 `__pycache__`、`*.pyc`），
   顶层 zip 去 `installers/`；调服务端 `bin/publish_release.sh <ver> <incoming> --base <state/current> --patch`；
-  再调 `verify_feed.sh` 并用 HTTP 核对 manifest 的 version 与文件集。
+  更新 `installers/latest/` 软链后调 `verify_feed.sh` 并用 HTTP 核对 manifest 的 version 与文件集。
+- 多基线增量包：默认只按 `state/current` 生成一套 `changes_<ver>.json` 与 `patches/<base>__<ver>.zip`；需要覆盖更早基线时，
+  用 `deploy/server/manifest_gen.py <release树> <ver> <临时manifest> --root <临时目录> --base <旧版本> --base-manifest <基线清单> --changes <临时changes> --patch --patch-dir <输出目录> --patch-rel patches/<旧版本>__<ver>.zip` 生成增量包，再上传到服务端 `patches/`（1.0.7.5 已补 `1.0.7.1__1.0.7.5.zip`、`1.0.7.2__1.0.7.5.zip`）。
 - 首次发布/同版重发：`--base none` 或 `--base <更早版本>`（自动 base == 本次版本会直接报错）。
-- `1.0.7.4` 为布局调整与 Q910 归类发版：仅同步源码/文档与 tag，未重新打包 exe、未执行 `publish_to_server.py`，feed 仍停留在 `1.0.7.2`。
-- 回滚（只改 feed 指针，不删 releases；回滚后请再跑 verify）：
+- `1.0.7.4`（2026-12-25）已完成打包并发布：服务端保留 42 文件基线清单 `releases/1.0.7.4/manifest.json`；上版文档里“feed 仍停留在 1.0.7.2”的记载已过时，现由 `1.0.7.5` 接续（`state/current=1.0.7.5`）。
+- 回滚（只改 feed 指针，不删 releases；同时把 `installers/latest/` 软链重指到目标版本的同名安装包；回滚后请再跑 verify）：
   ```powershell
-  ssh xuanbin@192.168.1.23 "bash /data/dept/testwork/log_monitor/bin/rollback.sh 1.0.7.0"
+  ssh xuanbin@192.168.1.23 "bash /data/dept/testwork/log_monitor/bin/rollback.sh 1.0.7.4"
   ssh xuanbin@192.168.1.23 "bash /data/dept/testwork/log_monitor/bin/verify_feed.sh"
   ```
+- 发布脚本改动 `deploy/server/*` 后同步到服务器 `bin/`（`rollback.sh` 等与发布/回滚/nginx 相关脚本需保持一致）。
 
 ## 5. 源码存档与三端推送
 
@@ -94,7 +109,7 @@
   公钥在服务器 `xuanbin` 的 `~/.ssh/authorized_keys`（注释 `log-monitor-release`）；
   本机 `~/.ssh/config` 的 `Host 192.168.1.23` 段指定 User xuanbin 与该 IdentityFile。
 - 注意：push 只带已提交历史；当前 deploy/ 下的脚本与测试需按正常流程 commit 后才会进入 server 源码存档。
-  源码存档已推送 `main`（当前 1.0.7.4 提交，tag `v1.0.7.4`）与全部本地 tag。
+  源码存档已推送 `main`（当前 1.0.7.5 提交，tag `v1.0.7.5`）与全部本地 tag。
 
 ## 6. 首次部署 / 恢复
 
@@ -115,15 +130,15 @@ bash /data/dept/testwork/log_monitor/bin/bootstrap_server.sh   # 建目录/初�
 - 本地配置 `.update_state/update-settings.json`（属禁覆盖层），环境变量前缀 `LOG_MONITOR_UPDATE_*`。
 - 安装版 `installer/build_installer.py` + `installer/log_monitor.iss`（Inno Setup 6）：
   ```powershell
-  .venv\Scripts\python.exe installer\build_installer.py   # 产物 temp_work\_installer_out\log_monitor-1.0.7.4-setup.exe
+  .venv\Scripts\python.exe installer\build_installer.py   # 产物 temp_work\_installer_out\log_monitor-1.0.7.5-setup.exe
   ```
   用户级安装到 `%LOCALAPPDATA%\Programs\log_monitor`（保证程序目录可写以支撑增量更新），含开始菜单/桌面快捷方式与卸载项；
   卸载仅按可执行文件路径归属停止本安装目录进程，并询问是否删除 `output/` 等运行数据（`/DELETEDATA=1` 强制删、`/KEEPDATA=1` 强制保留）。
-- 发布时带安装版：`python deploy/publish_to_server.py --setup-exe temp_work\_installer_out\log_monitor-1.0.7.4-setup.exe`。
+- 发布时带安装版：`python deploy/publish_to_server.py --setup-exe temp_work\_installer_out\log_monitor-1.0.7.5-setup.exe`。
 
 ## 8. 已验证 / 未覆盖
 
-已验证（2026-12-22）：
+已验证（2026-12-22，1.0.7.1 发布时；1.0.7.5 发布时已重新实测 feed/增量/升级/nginx，见交付记录）：
 
 - nginx 8082：`Server: nginx`，manifest 200 + `Accept-Ranges: bytes`；Range `bytes=0-99` → 206 + `Content-Range: bytes 0-99/6269`；
   越界 → 416；下载 README.md 的 sha256 与清单一致；`/source`、`/bin`、`/state/current`、`/logs`、目录列表均 404。

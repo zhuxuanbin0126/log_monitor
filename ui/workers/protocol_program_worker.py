@@ -7,10 +7,12 @@
 from PySide6.QtCore import QThread, Signal
 
 import threading
+import time
 
 from business.protocol_program_service import ProtocolProgramService
 from service.logging_service import get_logger
 from service.protocol import get_device_status
+from ..format_utils import format_duration
 
 logger = get_logger(__name__)
 
@@ -22,6 +24,10 @@ class ProtocolProgramWorker(QThread):
     """阶段提示（写入结果区）。"""
     item_done = Signal(str, bool, str)
     """``(设备ID, 是否成功, 文案)``，每台一条。"""
+    progress_count = Signal(int, int)
+    """``(已处理台数, 总台数)``：成功+失败均计入已处理。"""
+    device_elapsed = Signal(str, float)
+    """``(设备ID, 单台耗时秒)``。"""
     finished_all = Signal(int, int)
     """``(成功台数, 总台数)``。"""
 
@@ -42,29 +48,45 @@ class ProtocolProgramWorker(QThread):
     def run(self) -> None:
         ok_count = 0
         total = len(self._devices)
+        done = 0
         for device_id, ip, password, package_path in self._devices:
             if self._cancel_event.is_set():
                 self.progress.emit("已中断：剩余设备未发送")
                 break
-            if not package_path:
-                self.item_done.emit(
-                    device_id, False,
-                    f"{device_id} 协议发送失败（选择节目文件）: 未提供该型号的节目文件路径")
-                continue
-            self.progress.emit(f"[{device_id}] 开始协议发送节目（{package_path}）")
+            started = time.monotonic()
+            pending: list = []
             try:
-                result = ProtocolProgramService.send_program(
-                    device_id, ip, password, package_path,
-                    progress=self.progress.emit, cancel_event=self._cancel_event)
-            except Exception as exc:  # pylint: disable=broad-except
-                logger.exception("[协议发送] %s 线程异常", device_id)
-                self.item_done.emit(device_id, False, f"{device_id} 协议发送失败（异常阶段）: {exc}")
-                continue
-            if result.success:
-                ok_count += 1
-                self.item_done.emit(device_id, True, result.message)
-            else:
-                self.item_done.emit(device_id, False, result.error or "协议发送失败")
+                if not package_path:
+                    pending.append((
+                        device_id, False,
+                        f"{device_id} 协议发送失败（选择节目文件）: 未提供该型号的节目文件路径"))
+                else:
+                    self.progress.emit(f"[{device_id}] 开始协议发送节目（{package_path}）")
+                    try:
+                        result = ProtocolProgramService.send_program(
+                            device_id, ip, password, package_path,
+                            progress=self.progress.emit, cancel_event=self._cancel_event)
+                    except Exception as exc:  # pylint: disable=broad-except
+                        logger.exception("[协议发送] %s 线程异常", device_id)
+                        pending.append((
+                            device_id, False,
+                            f"{device_id} 协议发送失败（异常阶段）: {exc}"))
+                    else:
+                        if result.success:
+                            ok_count += 1
+                            pending.append((device_id, True, result.message))
+                        else:
+                            pending.append(
+                                (device_id, False, result.error or "协议发送失败"))
+            finally:
+                elapsed = time.monotonic() - started
+                logger.info("[协议发送] %s 处理结束，耗时 %s",
+                            device_id, format_duration(elapsed))
+                done += 1
+                self.device_elapsed.emit(device_id, elapsed)
+                for args in pending:
+                    self.item_done.emit(*args)
+                self.progress_count.emit(done, total)
         self.finished_all.emit(ok_count, total)
 
 
@@ -79,6 +101,11 @@ class ProtocolProbeWorker(QThread):
         super().__init__(parent)
         self._token = int(token)
         self._devices = [tuple(device) for device in devices]
+        self._should_stop = False
+
+    def stop(self) -> None:
+        """请求停止（协作式：当前设备探测收尾后结束）。"""
+        self._should_stop = True
 
     def run(self) -> None:
         from service.device_utils import is_android_device
@@ -86,6 +113,8 @@ class ProtocolProbeWorker(QThread):
 
         results = {}
         for device_id, ip in self._devices:
+            if self._should_stop:
+                break
             try:
                 if is_android_device(device_id):
                     results[device_id] = get_device_status(ip) is not None

@@ -119,6 +119,25 @@ def test_state_switches_stay_consistent(qapp):
     assert panel.clear_history_button.isEnabled()
 
 
+def test_scan_running_blocks_launch_but_keeps_filter_editable(qapp):
+    """扫描期间：刷新/操作按钮禁用，筛选输入框保持可编辑（变更由主窗口合并）。"""
+    from ui.control_panel import CAP_SCREENSHOT, ControlPanel
+
+    panel = ControlPanel()
+    panel.set_capability_enabled(CAP_SCREENSHOT, True)
+    panel.set_scan_running(True)
+    assert not panel.refresh_button.isEnabled()
+    assert not panel.query_all_button.isEnabled()
+    assert not panel.start_monitor_button.isEnabled()
+    assert panel.dev_type_combo.isEnabled()
+    assert "设备列表扫描进行中" in panel.query_all_button.toolTip()
+
+    panel.set_scan_running(False)
+    assert panel.refresh_button.isEnabled()
+    assert panel.query_all_button.isEnabled()
+    assert panel.start_monitor_button.isEnabled()
+
+
 def test_layout_fits_common_width_without_clipping(qapp):
     from PySide6.QtCore import QPoint
     from PySide6.QtWidgets import QPushButton

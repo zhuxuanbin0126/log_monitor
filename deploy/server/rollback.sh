@@ -107,4 +107,20 @@ log "rolled back $CURRENT -> $TARGET (releases 未删除)"
 
 NOW_CURRENT="$(cat "$ROOT/state/current")"
 [[ "$NOW_CURRENT" == "$TARGET" ]] || die 4 "指针自检失败：state/current=$NOW_CURRENT 期望 $TARGET"
+
+# 下载页固定「最新」入口随回滚同步（旧版本安装包仍在 installers/ 时重指软链）。
+INSTALLERS="$ROOT/installers"
+if [[ -d "$INSTALLERS" ]]; then
+  mkdir -p "$INSTALLERS/latest"
+  TARGET_SETUP="log_monitor-$TARGET-setup.exe"
+  TARGET_ZIP="log_monitor_${TARGET}_win64.zip"
+  if [[ -f "$INSTALLERS/$TARGET_SETUP" ]]; then
+    ln -sfn "../$TARGET_SETUP" "$INSTALLERS/latest/setup.exe"
+    log "latest setup -> $TARGET_SETUP"
+  fi
+  if [[ -f "$INSTALLERS/$TARGET_ZIP" ]]; then
+    ln -sfn "../$TARGET_ZIP" "$INSTALLERS/latest/log_monitor_win64.zip"
+    log "latest zip -> $TARGET_ZIP"
+  fi
+fi
 printf 'rolled back to %s (was %s)\n' "$TARGET" "$CURRENT"

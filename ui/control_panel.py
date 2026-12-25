@@ -3,7 +3,7 @@ from PySide6.QtWidgets import (
     QPushButton, QGroupBox, QSpinBox, QCheckBox, QFileDialog, QLineEdit,
     QSizePolicy,
 )
-from PySide6.QtCore import Signal
+from PySide6.QtCore import Qt, Signal
 from config import default_dev_type, supported_dev_types
 from service.device_utils import is_android_device
 
@@ -85,6 +85,7 @@ class ControlPanel(QWidget):
         self.dev_type = default_dev_type
         self._monitoring = False
         self._task_running = False
+        self._scanning = False
         self._resume_available = False
         self._resume_count = 0
         self._protocol_send_eligible = False
@@ -392,11 +393,15 @@ class ControlPanel(QWidget):
         return self.maintenance_group
 
     def _build_service_group(self):
-        """「运维服务」：ADB（仅 Android）与 SSH（Android/Linux）开关（关闭属高风险）。"""
+        """「运维服务」：ADB（仅 Android）与 SSH（Android/Linux）开关（关闭属高风险）。
+
+        两组排在同一行：组内「开启 → 时长 → 关闭」紧邻，四个按钮与两个输入框
+        统一等宽对齐；不再用列 stretch 把开启/关闭拉到两端留出大片空白。
+        """
         self.service_group = QGroupBox("运维服务")
-        grid = QGridLayout(self.service_group)
-        grid.setHorizontalSpacing(6)
-        grid.setVerticalSpacing(4)
+        row_layout = QHBoxLayout(self.service_group)
+        row_layout.setSpacing(4)
+        row_layout.setAlignment(Qt.AlignmentFlag.AlignLeft)
 
         # 协议下发 Set Development 开/关 ADB（仅 Android 设备；选择变化由主窗口刷新可用性）
         self._enable_adb_tooltip = (
@@ -408,7 +413,8 @@ class ControlPanel(QWidget):
         self.enable_adb_button.setToolTip(self._enable_adb_tooltip)
         self.enable_adb_button.clicked.connect(self.enable_adb_clicked.emit)
 
-        self.adb_duration_label = QLabel("ADB时长(秒):")
+        self.adb_duration_label = QLabel("ADB:")
+        self.adb_duration_label.setToolTip("ADB 开启时长（秒，非负整数）")
         self.adb_duration_edit = QLineEdit("0")
         self.adb_duration_edit.setToolTip("ADB 开启时长（秒，非负整数）")
 
@@ -429,7 +435,8 @@ class ControlPanel(QWidget):
         self.enable_ssh_button.setToolTip(self._enable_ssh_tooltip)
         self.enable_ssh_button.clicked.connect(self.enable_ssh_clicked.emit)
 
-        self.ssh_duration_label = QLabel("SSH时长(秒):")
+        self.ssh_duration_label = QLabel("SSH:")
+        self.ssh_duration_label.setToolTip("SSH 开启时长（秒，非负整数）")
         self.ssh_duration_edit = QLineEdit("0")
         self.ssh_duration_edit.setToolTip("SSH 开启时长（秒，非负整数）")
 
@@ -442,31 +449,26 @@ class ControlPanel(QWidget):
         self.disable_ssh_button = self._danger_button("关闭SSH", self._disable_ssh_tooltip)
         self.disable_ssh_button.clicked.connect(self.disable_ssh_clicked.emit)
 
-        rows = (
-            (self.enable_adb_button, self.adb_duration_label,
-             self.adb_duration_edit, self.disable_adb_button),
-            (self.enable_ssh_button, self.ssh_duration_label,
-             self.ssh_duration_edit, self.disable_ssh_button),
-        )
-        for row, widgets in enumerate(rows):
-            for column, widget in enumerate(widgets):
-                grid.addWidget(widget, row, column)
-        for edit in (self.adb_duration_edit, self.ssh_duration_edit):
-            edit.setFixedWidth(72)
         buttons = (
             self.enable_adb_button, self.disable_adb_button,
             self.enable_ssh_button, self.disable_ssh_button,
         )
-        button_width = max(button.sizeHint().width() for button in buttons) + 8
-        for button in buttons:
-            button.setFixedWidth(button_width)
-        label_width = max(
-            self.adb_duration_label.sizeHint().width(),
-            self.ssh_duration_label.sizeHint().width())
+        records = (self.adb_duration_edit, self.ssh_duration_edit)
+        control_width = max(button.sizeHint().width() for button in buttons)
+        control_height = max(widget.sizeHint().height() for widget in (*buttons, *records))
+        for widget in (*buttons, *records):
+            widget.setFixedWidth(control_width)
+            widget.setFixedHeight(control_height)
         for label in (self.adb_duration_label, self.ssh_duration_label):
-            label.setMinimumWidth(label_width)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(3, 1)
+            label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
+
+        for widget in (self.enable_adb_button, self.adb_duration_label,
+                       self.adb_duration_edit, self.disable_adb_button):
+            row_layout.addWidget(widget)
+        row_layout.addSpacing(10)
+        for widget in (self.enable_ssh_button, self.ssh_duration_label,
+                       self.ssh_duration_edit, self.disable_ssh_button):
+            row_layout.addWidget(widget)
         return self.service_group
 
     # ---------------------------------------------------------------- 能力使能
@@ -549,9 +551,24 @@ class ControlPanel(QWidget):
         parts.extend(notices)
         return "；".join(parts)
 
+    def set_scan_running(self, scanning):
+        """设备列表扫描进行中：禁用发起类操作，防止扫描/任务并发与半张表操作。"""
+        scanning = bool(scanning)
+        if self._scanning == scanning:
+            return
+        self._scanning = scanning
+        self._apply_enabled_state()
+
+    def _apply_scan_controls(self):
+        """扫描按钮与筛选入口：扫描/任务中不可再次发起；筛选变更在扫描中允许并合并。"""
+        busy_task = self._monitoring or self._task_running
+        self.refresh_button.setEnabled(not (busy_task or self._scanning))
+        self.dev_type_combo.setEnabled(not busy_task)
+
     def _apply_enabled_state(self):
-        """统一计算可用性：能力本身可用 && 当前未在监控/执行任务。"""
-        busy = self._monitoring or self._task_running
+        """统一计算可用性：能力本身可用 && 当前未在监控/执行任务/扫描设备。"""
+        busy_task = self._monitoring or self._task_running
+        busy = busy_task or self._scanning
         for capability, widgets in self._capability_widgets.items():
             state = self._capabilities.get(capability, {})
             enabled = bool(state.get('eligible', True)) and not busy
@@ -560,9 +577,11 @@ class ControlPanel(QWidget):
         self.start_monitor_button.setEnabled(not busy)
         self.stop_task_button.setEnabled(self._task_running or self._monitoring)
         self.resume_task_button.setEnabled(self._resume_available and not busy)
-        self._refresh_tooltips(busy)
+        self._apply_scan_controls()
+        busy_reason = "监控或任务进行中" if busy_task else "设备列表扫描进行中"
+        self._refresh_tooltips(busy, busy_reason)
 
-    def _refresh_tooltips(self, busy):
+    def _refresh_tooltips(self, busy, busy_reason="监控或任务进行中"):
         """把禁用原因写回 tooltip，避免按钮静默置灰。"""
         for capability, widgets in self._capability_widgets.items():
             state = self._capabilities.get(capability, {})
@@ -578,7 +597,7 @@ class ControlPanel(QWidget):
                     if notice:
                         lines.append(notice)
                     if busy:
-                        lines.append("当前不可用：监控或任务进行中")
+                        lines.append(f"当前不可用：{busy_reason}")
                 widget.setToolTip("\n".join(lines))
 
     # ---------------------------------------------------------------- 任务反馈
@@ -661,10 +680,6 @@ class ControlPanel(QWidget):
         """设置监控状态"""
         self._monitoring = bool(is_monitoring)
         
-        # 禁用/启用其他控制
-        self.refresh_button.setEnabled(not is_monitoring)
-        self.dev_type_combo.setEnabled(not is_monitoring)
-        
         # 禁用/启用监控控制区域的所有按钮和复选框
         self.delay_spin.setEnabled(not is_monitoring)
         self.monitor_time_check.setEnabled(not is_monitoring)
@@ -673,7 +688,7 @@ class ControlPanel(QWidget):
         self.monitor_screenshot_check.setEnabled(not is_monitoring)
         self.screenshot_path_button.setEnabled(not is_monitoring)
         
-        # 开始/停止监控按钮 + 查询/控制区域按统一能力状态刷新
+        # 开始/停止监控按钮 + 刷新/筛选入口 + 查询/控制区域按统一状态刷新
         self.stop_monitor_button.setEnabled(is_monitoring)
         self._apply_enabled_state()
         

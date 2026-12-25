@@ -67,9 +67,28 @@ class QueryResultPresenter:
                 if isinstance(value, str)
                 and any(mark in value for mark in NOT_APPLICABLE_MARKS)]
 
-    def present(self, device_id: str, results: dict) -> bool:
-        """输出单设备结果，返回是否成功。"""
-        self._log(f"\n设备 {device_id} 操作结果:")
+    @staticmethod
+    def failure_reason(results: dict) -> str:
+        """从结果字典提炼失败原因（供批次结束汇总列出 ID 与原因）。"""
+        reasons = []
+        for key, value in (results or {}).items():
+            if isinstance(value, dict):
+                error = value.get('error')
+                if error:
+                    reasons.append(f"{key}: {error}")
+                continue
+            if not isinstance(value, str):
+                continue
+            if any(mark in value for mark in NOT_APPLICABLE_MARKS):
+                continue
+            if any(mark in value for mark in FAILURE_MARKS):
+                reasons.append(f"{key}: {value}")
+        return "；".join(reasons) or "查询结果异常"
+
+    def present(self, device_id: str, results: dict, elapsed=None) -> bool:
+        """输出单设备结果，返回是否成功；``elapsed`` 为耗时文案，并入标题同一行。"""
+        suffix = f"（耗时 {elapsed}）" if elapsed else ""
+        self._log(f"\n设备 {device_id} 操作结果{suffix}:")
 
         if 'device_time' in results:
             self._present_device_time(results['device_time'])

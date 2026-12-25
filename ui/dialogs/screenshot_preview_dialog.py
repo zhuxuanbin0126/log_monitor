@@ -113,10 +113,16 @@ class ScreenshotPreviewDialog(QDialog):
         self._set_hint("正在协议截图 ...", color="#0078D4")
         worker = ProtocolScreenshotWorker(self._device_id, self._ip, self._screenshot_path)
         worker.done.connect(self._on_capture_done)
-        worker.finished.connect(lambda w=worker: self._release_worker(w))
+        worker.finished.connect(self._on_capture_worker_finished)
         type(self)._active_workers.add(worker)
         self._worker = worker
         worker.start()
+
+    def _on_capture_worker_finished(self) -> None:
+        """线程真正退出后（built-in finished 队列回调）在主线程回收。"""
+        worker = self.sender()
+        if worker is not None:
+            self._release_worker(worker)
 
     def _release_worker(self, worker) -> None:
         self._active_workers.discard(worker)
@@ -193,6 +199,22 @@ class ScreenshotPreviewDialog(QDialog):
     def wheelEvent(self, event: QWheelEvent) -> None:  # noqa: N802 (Qt 命名)
         self._zoom_by(1 if event.angleDelta().y() > 0 else -1)
         event.accept()
+
+    def closeEvent(self, event):  # noqa: N802 (Qt 命名)
+        """关闭前等协议截图线程收尾，避免窗口销毁后在跑线程失去接收者。"""
+        worker = self._worker
+        if worker is not None:
+            for signal in (worker.done, worker.finished):
+                try:
+                    signal.disconnect()
+                except (TypeError, RuntimeError):
+                    pass
+            if worker.isRunning():
+                worker.wait()
+            self._worker = None
+            type(self)._active_workers.discard(worker)
+            worker.deleteLater()
+        super().closeEvent(event)
 
     def eventFilter(self, watched, event):  # noqa: N802 (Qt 命名)
         """滚动区视口上的滚轮也用于缩放（否则会被滚动条吃掉）。"""

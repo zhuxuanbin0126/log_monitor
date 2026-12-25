@@ -1,6 +1,7 @@
 from PySide6.QtCore import QThread, Signal
 import socket
 import threading
+import time
 
 from service.tool_service import ToolService
 from service import ssh_service
@@ -18,6 +19,7 @@ from config import (
     PROTOCOL_PORT, QUERY_MAX_WORKERS, SCREENSHOT_MAX_WORKERS,
 )
 from business.query_dispatcher import build_query_dispatch
+from .format_utils import format_duration
 
 logger = get_logger(__name__)
 
@@ -83,6 +85,7 @@ class SerialQueryManager(QThread):
     finished_signal = Signal(int)
     state_signal = Signal(str, str)  # (device_id, state) 状态追踪信号
     progress_signal = Signal(int, int)  # (current, total) 进度信号
+    device_elapsed = Signal(str, float)  # (device_id, 单台耗时秒)
     
     # 查询状态枚举
     STATE_IDLE = "IDLE"
@@ -131,6 +134,16 @@ class SerialQueryManager(QThread):
         if device_id:
             self._current_device = device_id
         self.state_signal.emit(self._current_device, state)
+
+    def _emit_elapsed(self, device_id, elapsed):
+        """上报单台设备处理耗时（测试用 __new__ 构造的桩对象可能没有该信号）。"""
+        signal = getattr(self, "device_elapsed", None)
+        if signal is None:
+            return
+        try:
+            signal.emit(device_id, max(0.0, float(elapsed)))
+        except (RuntimeError, TypeError):
+            pass
         
     def run(self):
         """按「协议可用性」分池执行：协议池高并发，legacy（adb/SSH）池低并发。"""
@@ -241,13 +254,15 @@ class SerialQueryManager(QThread):
         started = [0]
         counter_lock = threading.Lock()
 
-        def _bump_progress():
+        def _emit_progress(done):
             if not advance:
                 return
-            self.progress_signal.emit(base + completed[0], total_devices)
+            # 在计数锁内 emit：并发完成时进度信号严格按 1,2,...,N 递增，不跳号/不倒退
+            self.progress_signal.emit(base + done, total_devices)
 
         def _handle_device(device_info):
             device_id, ip, password, system_type = device_info
+            device_started = time.monotonic()
             with counter_lock:
                 started[0] += 1
                 index = base + started[0]
@@ -267,17 +282,19 @@ class SerialQueryManager(QThread):
                     with counter_lock:
                         self.offline_devices.append(device_info)
                         completed[0] += 1
-                    _bump_progress()
+                        _emit_progress(completed[0])
+                    self._emit_elapsed(device_id, time.monotonic() - device_started)
                     return device_id
             elif not self._probe_device(device_id, ip):
                 # 离线：不 mark_done，设备保留在未完成清单里（可续跑）
                 with counter_lock:
                     self.offline_devices.append(device_info)
                     completed[0] += 1
+                    _emit_progress(completed[0])
+                self._emit_elapsed(device_id, time.monotonic() - device_started)
                 self.state_signal.emit(device_id, self.STATE_OFFLINE)
                 logger.info("[任务管理器] %s (%s) 不可达，本轮跳过（结束后会再试一次）",
                             device_id, ip)
-                _bump_progress()
                 return device_id
             else:
                 # Android：SSH 依赖任务先探测/协议临时开启 SSH；失败只告警，不阻断协议/ADB
@@ -292,7 +309,7 @@ class SerialQueryManager(QThread):
                 GLOBAL_TASK.mark_done(device_info)
                 with counter_lock:
                     completed[0] += 1
-                _bump_progress()
+                    _emit_progress(completed[0])
             return device_id
 
         run_windowed(
@@ -393,6 +410,7 @@ class SerialQueryManager(QThread):
         **协议可取全的信息类查询**（``PROTOCOL_ONLY_TYPES``）在协议可用时跳过
         adb connect 与 SSH 初始化 —— 这是「查询全部信息」单机也要等 >5s 的主因。
         """
+        device_started = time.monotonic()
         protocol_ready = self._protocol_ready(device_id, ip)
         if protocol_ready:
             logger.info("[任务管理器] %s(%s) 协议可用，跳过 adb/SSH 前置", device_id, ip)
@@ -454,7 +472,10 @@ class SerialQueryManager(QThread):
             else:
                 dispatch[self.query_type]()
 
-            logger.info("[任务管理器] %s 查询完成，结果键=%s", device_id, sorted(results.keys()))
+            elapsed = time.monotonic() - device_started
+            logger.info("[任务管理器] %s 查询完成，结果键=%s，耗时 %s",
+                        device_id, sorted(results.keys()), format_duration(elapsed))
+            self._emit_elapsed(device_id, elapsed)
             self._set_state(self.STATE_DONE)
             self.result_signal.emit(device_id, results)
 
@@ -463,6 +484,10 @@ class SerialQueryManager(QThread):
                 self._start_info_refresher(device_id, ip, password)
 
         except Exception as e:
+            elapsed = time.monotonic() - device_started
+            logger.info("[任务管理器] %s 查询异常，耗时 %s: %s",
+                        device_id, format_duration(elapsed), e)
+            self._emit_elapsed(device_id, elapsed)
             self._set_state(self.STATE_ERROR)
             error_msg = f"查询设备 {device_id} ({ip}) 时出错: {str(e)}"
             self.error_signal.emit(device_id, error_msg)
@@ -503,10 +528,14 @@ class SerialQueryManager(QThread):
 
         这些 QThread 没有父对象、只由类级集合持有引用；若窗口先被销毁而线程仍在跑，
         解释器退出时会触发 ``QThread: Destroyed while thread is still running``。
+        ``timeout_ms=None`` 表示等待到真正退出（关窗路径用它避免残留线程）。
         """
         for refresher in list(cls._active_refreshers):
             try:
-                refresher.wait(timeout_ms)
+                if timeout_ms is None:
+                    refresher.wait()
+                else:
+                    refresher.wait(timeout_ms)
             except Exception:  # pylint: disable=broad-except
                 pass
 

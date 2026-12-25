@@ -41,6 +41,10 @@ VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:\.\d+)?$")
 CONFIG_VERSION_RE = re.compile(r"^VERSION\s*=\s*['\"]([^'\"]+)['\"]", re.MULTILINE)
 EXCLUDE_DIRS = {"__pycache__", ".pytest_cache"}
 EXCLUDE_SUFFIXES = {".pyc", ".pyo"}
+#: 下载页固定「最新」入口：installers/latest/<固定名> -> ../<版本化文件名>，发版时自动重指，回滚由 rollback.sh 重指。
+LATEST_DIR = "installers/latest"
+LATEST_ZIP_NAME = "log_monitor_win64.zip"
+LATEST_SETUP_NAME = "setup.exe"
 
 
 class PublishError(Exception):
@@ -90,6 +94,30 @@ def build_tar_gz(entries) -> bytes:
             with path.open("rb") as handle:
                 archive.addfile(info, handle)
     return buffer.getvalue()
+
+
+def latest_installer_links(installers, setup_exe) -> dict:
+    """本次发布要挂到 installers/latest/ 的固定名 -> 版本化文件名；未上传的产物流空由命令清理。"""
+    links = {}
+    if installers:
+        links[LATEST_ZIP_NAME] = installers[0][1]
+    if setup_exe is not None:
+        links[LATEST_SETUP_NAME] = setup_exe.name
+    return links
+
+
+def latest_links_command(root: str, links: dict) -> str:
+    """生成远端更新 latest 软链的命令：两个固定入口都以原子 ln -sfn 指向本次上传物。"""
+    latest = f"{root}/{LATEST_DIR}"
+    parts = [f"mkdir -p {shlex.quote(latest)}"]
+    for stable, target in links.items():
+        parts.append(
+            f"ln -sfn {shlex.quote('../' + target)} {shlex.quote(f'{latest}/{stable}')}")
+    for stable in (LATEST_ZIP_NAME, LATEST_SETUP_NAME):
+        if stable not in links:
+            parts.append(f"rm -f {shlex.quote(f'{latest}/{stable}')}")
+    parts.append(f"ls -l {shlex.quote(latest)}")
+    return " && ".join(parts)
 
 
 def find_ssh() -> str:
@@ -243,6 +271,8 @@ def main(argv=None) -> int:
         print(f"[publish] dry-run ssh: mkdir -p {incoming} && tar -xzf - -C {incoming}  ({len(files)} files)")
         if setup_exe is not None:
             print(f"[publish] dry-run setup.exe -> {args.root}/installers/{setup_exe.name}")
+        links = latest_installer_links(installers, setup_exe)
+        print(f"[publish] dry-run latest: {args.root}/{LATEST_DIR} -> {links}")
         print(f"[publish] dry-run ssh: {publish_cmd}")
         print(f"[publish] dry-run ssh: bash {args.root}/bin/verify_feed.sh --root {args.root}")
         print(f"[publish] dry-run http: {feed_url}/feed/manifest.json")
@@ -281,6 +311,9 @@ def main(argv=None) -> int:
                 stdin_bytes=data,
             )
             print(f"[publish] setup.exe -> {args.root}/installers/{setup_exe.name}")
+        links = latest_installer_links(installers, setup_exe)
+        run_checked(args, latest_links_command(args.root, links), "更新 installers/latest 软链")
+        print(f"[publish] latest 下载入口已更新：{links}")
     finally:
         run_remote(args, f"rm -rf {shlex.quote(incoming)}")
 

@@ -14,9 +14,12 @@
 :func:`service.protocol.set_query.set_development` 自动走 KeyEvent 解锁后重发。
 """
 
+import time
+
 from PySide6.QtCore import QThread, Signal
 
 from service.logging_service import get_logger
+from ..format_utils import format_duration
 from service.protocol.set_query import (
     ADB_MODE_BOTH, ADB_TIMER_ON, disable_all_adb, set_development,
 )
@@ -30,6 +33,8 @@ class AdbControlWorker(QThread):
     progress_signal = Signal(str)
     device_done = Signal(str, bool, str)   # device_id, 是否成功, 说明
     finished_signal = Signal(int, int)     # 成功数, 总数
+    progress_count = Signal(int, int)      # 已处理台数（成功+失败）, 总台数
+    device_elapsed = Signal(str, float)    # device_id, 单台耗时（秒）
 
     def __init__(self, devices, action="enable", timer_ms=ADB_TIMER_ON, parent=None):
         """
@@ -58,11 +63,13 @@ class AdbControlWorker(QThread):
     def run(self) -> None:
         ok_count = 0
         total = len(self._devices)
+        done = 0
         verb = "开启" if self.action == "enable" else "关闭"
         for device_id, ip in self._devices:
             if self._should_stop:
                 break
             self.progress_signal.emit(f"正在{verb} {device_id} ({ip}) 的 ADB ...")
+            started = time.monotonic()
             try:
                 if self.action == "enable":
                     ok, message = set_development(ip, ADB_MODE_BOTH, self._timer_ms)
@@ -71,7 +78,14 @@ class AdbControlWorker(QThread):
             except Exception as exc:  # pylint: disable=broad-except
                 logger.warning("设备 %s 协议%s ADB 异常: %s", device_id, verb, exc)
                 ok, message = False, f"协议异常: {exc}"
+            elapsed = time.monotonic() - started
+            logger.info("设备 %s %s ADB %s，耗时 %s",
+                        device_id, verb, "成功" if ok else "失败",
+                        format_duration(elapsed))
             if ok:
                 ok_count += 1
+            done += 1
+            self.device_elapsed.emit(device_id, elapsed)
             self.device_done.emit(device_id, ok, message)
+            self.progress_count.emit(done, total)
         self.finished_signal.emit(ok_count, total)

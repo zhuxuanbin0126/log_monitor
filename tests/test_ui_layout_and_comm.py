@@ -174,6 +174,47 @@ def test_service_group_adb_ssh_aligned_and_hint_text_removed(qapp):
         panel.close()
 
 
+def test_service_group_single_row_adb_ssh_adjacent_equal_width(qapp):
+    """ADB/SSH 同排并列：组内紧邻、输入框与按钮等宽、1280/1920 不裁切不换行。"""
+    from PySide6.QtCore import QPoint
+    from ui.control_panel import ControlPanel
+
+    panel = ControlPanel()
+    widgets = (
+        panel.enable_adb_button, panel.adb_duration_label,
+        panel.adb_duration_edit, panel.disable_adb_button,
+        panel.enable_ssh_button, panel.ssh_duration_label,
+        panel.ssh_duration_edit, panel.disable_ssh_button,
+    )
+    controls = (
+        panel.enable_adb_button, panel.adb_duration_edit, panel.disable_adb_button,
+        panel.enable_ssh_button, panel.ssh_duration_edit, panel.disable_ssh_button,
+    )
+    for width in (1280, 1920):
+        panel.resize(width, panel.sizeHint().height())
+        panel.show()
+        qapp.processEvents()
+        try:
+            positions = [widget.mapTo(panel, QPoint(0, 0)) for widget in widgets]
+            # 同一行、垂直居中对齐
+            centers = {pos.y() + widget.height() / 2
+                       for pos, widget in zip(positions, widgets)}
+            assert max(centers) - min(centers) <= 1, centers
+            # 输入框与四个按钮等宽对齐
+            assert {widget.width() for widget in controls} == {controls[0].width()}
+            assert panel.enable_adb_button.height() == panel.adb_duration_edit.height()
+            # 顺序：ADB 组在前、SSH 组并列在后；组内紧邻（无大片空白）
+            for index in range(len(widgets) - 1):
+                left = positions[index].x() + widgets[index].width()
+                gap = positions[index + 1].x() - left
+                assert 0 <= gap <= 14, (widgets[index], widgets[index + 1], gap)
+            # 不裁切
+            assert positions[-1].x() + widgets[-1].width() <= panel.width()
+            assert panel.sizeHint().width() <= 960
+        finally:
+            panel.close()
+
+
 def test_refresh_logs_two_timestamped_lines_for_discovery_and_completion():
     from types import SimpleNamespace
     from ui.main_window import MainWindow

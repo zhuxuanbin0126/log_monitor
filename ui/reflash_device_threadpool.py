@@ -140,7 +140,7 @@ class GetDeviceInfoManager(QObject):
         self._inflight += 1
         runnable = QRunnableWrapper(
             devices_info, pattern, self._emit_result, self._notify_finished,
-            cache_hit=cache_hit)
+            cache_hit=cache_hit, should_stop=lambda: self._stopped)
         self.pool.start(runnable)
 
     def _notify_finished(self):
@@ -180,7 +180,7 @@ class GetDeviceInfoManager(QObject):
 
 class QRunnableWrapper(QRunnable):
     def __init__(self, devices_info, pattern, emit_result, notify_finished=None,
-                 cache_hit=False):
+                 cache_hit=False, should_stop=None):
         super().__init__()
         # 持有 manager 的**绑定方法**（而非裸信号）：既能在停止后短路，
         # 也保证 manager 的 Python 对象在任务跑完前不会被回收。
@@ -190,6 +190,8 @@ class QRunnableWrapper(QRunnable):
         self.pattern = pattern
         # 提交时已命中缓存并上表：真实查询失败时保留缓存行，不再 emit None
         self.cache_hit = cache_hit
+        # 管理器停止后不再进入兜底重试（已取消的一轮尽快让出线程，避免关窗/刷新等待）
+        self.should_stop = should_stop
 
     def run(self):
         try:
@@ -214,6 +216,8 @@ class QRunnableWrapper(QRunnable):
         device_id, ip = _split_device_line(self.devices_info)
         devices = None
         for attempt, (connect_timeout, recv_timeout) in enumerate(_INFO_ATTEMPTS, start=1):
+            if self.should_stop is not None and self.should_stop():
+                break
             try:
                 devices = ToolService.get_device_info(
                     self.devices_info, self.pattern,

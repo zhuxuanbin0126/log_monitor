@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QApplication, QMessageBox, QDialog, QWidget,
                               QScrollArea)
 from datetime import datetime
 import os
+import re
 
 from .base_window import BaseWindow
 from .control_panel import (
@@ -68,6 +69,8 @@ class SshControlWorker(QThread):
     progress_signal = Signal(str)
     device_done = Signal(str, bool, str)   # device_id, 是否成功, 说明
     finished_signal = Signal(int, int)     # 成功数, 总数
+    progress_count = Signal(int, int)      # 已处理台数（成功+失败）, 总台数
+    device_elapsed = Signal(str, float)    # device_id, 单台耗时（秒）
 
     def __init__(self, devices, action="enable", timer_ms=0, parent=None):
         super().__init__(parent)
@@ -93,11 +96,13 @@ class SshControlWorker(QThread):
 
         ok_count = 0
         total = len(self._devices)
+        done = 0
         verb = "开启" if self.action == "enable" else "关闭"
         for device_id, ip in self._devices:
             if self._should_stop:
                 break
             self.progress_signal.emit(f"正在{verb} {device_id} ({ip}) 的 SSH ...")
+            started = time.monotonic()
             try:
                 if is_android_device(device_id):
                     from service.protocol.set_query import set_ssh
@@ -115,9 +120,16 @@ class SshControlWorker(QThread):
             except Exception as exc:  # pylint: disable=broad-except
                 logger.warning("设备 %s 协议%s SSH 异常: %s", device_id, verb, exc)
                 ok, message = False, f"协议异常: {exc}"
+            elapsed = time.monotonic() - started
+            logger.info("设备 %s %s SSH %s，耗时 %s",
+                        device_id, verb, "成功" if ok else "失败",
+                        format_duration(elapsed))
             if ok:
                 ok_count += 1
+            done += 1
+            self.device_elapsed.emit(device_id, elapsed)
             self.device_done.emit(device_id, ok, message)
+            self.progress_count.emit(done, total)
         self.finished_signal.emit(ok_count, total)
 
 
@@ -175,6 +187,8 @@ class MainWindow(BaseWindow):
         self.monitor_thread = None
         self.monitor_check_worker = None
         self._monitor_check_params = None
+        self._monitor_check_started_at = None
+        self._monitor_check_failures = {}
         self._closing = False
         self.serial_manager = None
         self.switch_log_file = None
@@ -194,6 +208,11 @@ class MainWindow(BaseWindow):
         self._manual_targets = self.comm_settings.manual_targets
         self.background_discovery = BackgroundDiscovery(
             self, interval_ms=int(self.comm_settings.heartbeat_interval_seconds * 1000))
+        # 设备类型输入框（可编辑）连续变更时先作废旧代次，再合并为一次新扫描
+        self._dev_type_debounce = QTimer(self)
+        self._dev_type_debounce.setSingleShot(True)
+        self._dev_type_debounce.setInterval(300)
+        self._dev_type_debounce.timeout.connect(self.refresh_device_list)
         self._ssh_status_worker = None
         self._ssh_status_pending = False
         self._ssh_status_token = 0
@@ -210,6 +229,32 @@ class MainWindow(BaseWindow):
         self._protocol_send_done = 0
         self._protocol_send_ok = 0
         self._protocol_send_running = False
+        self._protocol_send_started_at = None
+        self._protocol_send_failures = {}
+        self._protocol_send_device_elapsed = {}
+        self._program_export_started_at = None
+        self._program_export_done = 0
+        self._program_export_total = 0
+        self._program_export_failures = {}
+        self._program_export_device_elapsed = {}
+        self._adb_started_at = None
+        self._adb_done = 0
+        self._adb_total = 0
+        self._adb_action = "enable"
+        self._adb_failures = {}
+        self._adb_device_elapsed = {}
+        self._ssh_started_at = None
+        self._ssh_done = 0
+        self._ssh_total = 0
+        self._ssh_action = "enable"
+        self._ssh_failures = {}
+        self._ssh_device_elapsed = {}
+        self._query_device_elapsed = {}
+        self._query_failed_reasons = {}
+        self._last_query_progress = (0, 0)
+        self._device_info_started = {}
+        self._device_info_logged = set()
+        self._refresh_started_at = None
         self._update_worker = None
         
         # 启动时最大化窗口
@@ -370,7 +415,7 @@ class MainWindow(BaseWindow):
             self.device_list_view.update_device_info_field(device_id, 'adb_status', '开启')
 
             # 同步刷新 self.devices 中的数据
-            for info in self.devices:
+            for info in (self.devices or []):
                 if info.get('id') == device_id:
                     info['mac_address'] = mac_address
                     info['device_name'] = device_name
@@ -387,40 +432,75 @@ class MainWindow(BaseWindow):
         self.error_log_manager.handle(error_msg, device_id, ip)
 
     def on_dev_type_changed(self, text):
-        """设备类型改变时的处理"""
+        """设备类型/筛选条件改变：立即作废旧代次，并合并连续输入为一次新扫描。"""
         self.dev_type = text
         # 重新初始化日志文件
         base_dir = get_base_dir(self.dev_type)
         FileService.init_log_files(base_dir)
-        # 重新刷新设备列表
-        self.refresh_device_list()
+        if getattr(self, '_closing', False):
+            return
+        # 作废旧代次：在途扫描/补全的结果一律丢弃，不再回写新筛选的表格
+        self.control_panel.set_scan_running(True)
+        timer = getattr(self, '_dev_type_debounce', None)
+        if timer is not None:
+            timer.start()
+        self.refresh_controller.cancel()
+        if timer is None:
+            self.refresh_device_list()
     
     def on_monitor_check_progress(self, done, total):
-        """首次检查进度：状态栏 + 控制面板刷新状态同步更新。"""
+        """首次检查进度：状态栏 + 控制面板刷新状态同步更新（主线程槽）。"""
         if self._closing:
             return
         worker = self.monitor_check_worker
         if worker is not None and worker.was_stopped:
             self._set_task_status(
-                f"任务：首次检查 正在中断… 已完成 {done}/{total}", is_warning=True)
+                f"任务：首次检查 {done}/{total}（正在中断…）", is_warning=True)
         else:
             self._set_task_status(f"任务：首次检查 {done}/{total}")
         self.control_panel.update_refresh_status(f"首次检查 {done}/{total}")
 
-    def _finish_first_check_ui(self, checked, total, interrupted=False):
-        """首次检查未进入正式监控时恢复按钮与任务状态。"""
+    def _finish_first_check_ui(self, checked, total, interrupted=False, elapsed_text="未知"):
+        """首次检查未进入正式监控时恢复按钮与任务状态（保留完成/中断汇总）。"""
         self.control_panel.set_first_check_running(False)
         state = "已中断" if interrupted else "完成"
-        self.control_panel.update_refresh_status(f"首次检查{state} {checked}/{total}")
+        self.control_panel.update_refresh_status(f"首次检查 {state} {checked}/{total}")
         self.control_panel.set_task_running(self._other_tasks_running())
-        if not self._any_task_running():
-            self._set_task_status("任务：空闲")
+        if interrupted:
+            self._set_task_status(
+                f"任务：首次检查 已中断 {checked}/{total}（耗时 {elapsed_text}）",
+                is_warning=True)
+        elif not self._any_task_running():
+            self._set_task_status(
+                f"任务：首次检查 完成 {checked}/{total}（耗时 {elapsed_text}）")
+
+    def _format_elapsed_since(self, started_at):
+        """距 ``started_at`` 的总耗时文本；未开始返回「未知」。"""
+        if started_at is None:
+            return "未知"
+        return format_duration(max(0.0, time.monotonic() - started_at))
+
+    def _record_first_check_log(self, message):
+        """首次检查逐台日志：统一时间戳，并收集失败设备 ID/原因供结束汇总。"""
+        self.log(message)
+        match = re.match(
+            r"^设备\s+(\S+)\s*\([^)]*\)\s*"
+            r"(离线或无法连接|存在错误|设备时间获取失败|启动时间获取失败|"
+            r"启动次数获取失败|截图失败|截图时出错)(?:[:：]\s*)?(.*)$",
+            message or "")
+        if not match:
+            return
+        device_id = match.group(1)
+        kind = match.group(2)
+        detail = re.sub(r"（耗时 [^）]*）$", "", (match.group(3) or "").strip()).strip()
+        reason = f"{kind}: {detail}" if detail else kind
+        if not hasattr(self, '_monitor_check_failures'):
+            self._monitor_check_failures = {}
+        self._monitor_check_failures.setdefault(device_id, []).append(reason)
 
     def on_monitor_check_finished(self, result):
         """首次检查结束（或中断）：按已完成设备出原摘要，确认后启动正式监控。"""
         worker, self.monitor_check_worker = self.monitor_check_worker, None
-        if worker is not None:
-            worker.deleteLater()
         params, self._monitor_check_params = self._monitor_check_params, None
         if self._closing:
             return
@@ -429,16 +509,24 @@ class MainWindow(BaseWindow):
         processed_devices = list(result.get('devices') or [])
         checked = len(processed_devices)
         stopped = bool(result.get('stopped', bool(worker is not None and worker.was_stopped)))
+        elapsed_text = self._format_elapsed_since(
+            getattr(self, '_monitor_check_started_at', None))
+        self._monitor_check_started_at = None
 
         if stopped:
-            self.log(f"首次检查已中断：完成 {checked}/{total} 台，已完成设备的检查结果保留",
-                     is_warning=True, stamp=True)
+            self.log(f"首次检查已中断：已处理 {checked}/{total} 台，总耗时 {elapsed_text}，"
+                     f"已完成设备的检查结果保留", is_warning=True, stamp=True)
         else:
-            self.log(f"首次检查完成：{checked}/{total} 台", stamp=True)
+            self.log(f"首次检查完成：已处理 {checked}/{total} 台，总耗时 {elapsed_text}",
+                     stamp=True)
+        for device_id, reasons in getattr(self, '_monitor_check_failures', {}).items():
+            unique = list(dict.fromkeys(reasons))
+            self.log(f"首次检查失败设备：{device_id} - {'；'.join(unique)}", is_error=True)
 
         if not processed_devices or not params:
             self.log("首次检查没有可用的检查结果，已结束", is_warning=True)
-            self._finish_first_check_ui(checked, total, interrupted=stopped)
+            self._finish_first_check_ui(
+                checked, total, interrupted=stopped, elapsed_text=elapsed_text)
             return
 
         summary = build_monitor_summary(
@@ -469,7 +557,8 @@ class MainWindow(BaseWindow):
         )
         if reply == QMessageBox.StandardButton.No:
             self.log("监控已取消")
-            self._finish_first_check_ui(checked, total, interrupted=stopped)
+            self._finish_first_check_ui(
+                checked, total, interrupted=stopped, elapsed_text=elapsed_text)
             return
 
         # 开始正式监控
@@ -516,6 +605,8 @@ class MainWindow(BaseWindow):
             'screenshot_path': screenshot_path,
         }
         # 第一次获取设备信息，检测设备在线情况和可执行性
+        self._monitor_check_started_at = time.monotonic()
+        self._monitor_check_failures = {}
         self.log("开始第一次获取设备信息，检测设备在线情况...")
         self.log(f"首次检查 {total} 台设备（并发上限 {min(total, QUERY_MAX_WORKERS)}）...")
         self.control_panel.set_first_check_running(True)
@@ -527,8 +618,9 @@ class MainWindow(BaseWindow):
             selected_devices, self.dev_type, monitor_time, monitor_boot,
             monitor_start_count, capture_screenshot, screenshot_path, self)
         self.monitor_check_worker.progress_signal.connect(self.on_monitor_check_progress)
-        self.monitor_check_worker.log_signal.connect(self.log)
+        self.monitor_check_worker.log_signal.connect(self._record_first_check_log)
         self.monitor_check_worker.finished_signal.connect(self.on_monitor_check_finished)
+        self.monitor_check_worker.finished.connect(self.monitor_check_worker.deleteLater)
         self.monitor_check_worker.start()
 
     def _launch_monitor(self, delay_time, monitor_time, monitor_boot,
@@ -561,6 +653,7 @@ class MainWindow(BaseWindow):
         self.monitor_thread.status_signal.connect(self.update_status_bar)
         self.monitor_thread.error_signal.connect(self.handle_error)
         self.monitor_thread.monitor_result_signal.connect(self.on_monitor_result)
+        self.monitor_thread.progress_signal.connect(self.on_monitor_round_progress)
 
         self.monitor_thread.start()
         self.control_panel.set_monitor_status(True)
@@ -571,6 +664,12 @@ class MainWindow(BaseWindow):
         type_name = "所有类型的设备" if self.dev_type == 'A-B-C-D-H' else f"{self.dev_type} 类型设备"
         self._monitor_started_at = time.monotonic()
         self.log(f"开始监控{type_name}，查询间隔为 {delay_time} 秒{suffix}", stamp=True)
+
+    def on_monitor_round_progress(self, round_no, done, total):
+        """监控每轮设备级进度（主线程槽）：状态栏显示 ``监控第N轮 x/y``。"""
+        if self._closing:
+            return
+        self._set_task_status(f"任务：监控第{round_no}轮 {done}/{total}")
     
     def stop_monitor(self):
         """停止监控"""
@@ -597,6 +696,10 @@ class MainWindow(BaseWindow):
                     pass
                 try:
                     self.monitor_thread.monitor_result_signal.disconnect(self.on_monitor_result)
+                except TypeError:
+                    pass
+                try:
+                    self.monitor_thread.progress_signal.disconnect(self.on_monitor_round_progress)
                 except TypeError:
                     pass
                 self.monitor_thread = None
@@ -776,6 +879,9 @@ class MainWindow(BaseWindow):
             self.serial_manager.stop()
             self.serial_manager.wait()
 
+        # 查询/批量任务期间暂停后台心跳，避免心跳补全与任务并发抢设备通道
+        self.background_discovery.stop()
+
         # 注意：这里**不**清空任务状态。真正的登记在下面 GLOBAL_TASK.begin()，
         # 它本身就会清掉上一轮的中断标志与剩余清单；若中途取消（如关掉了确认框），
         # 上一次未完成的检查点仍然保留，用户还能「继续执行上一个任务」。
@@ -784,6 +890,9 @@ class MainWindow(BaseWindow):
         self.successful_devices = []
         self.failed_devices = []
         self.not_applicable_devices = []
+        self._query_failed_reasons = {}
+        self._query_device_elapsed = {}
+        self._last_query_progress = (0, len(devices_to_process))
         
         # 开始新的查询 变量作为数组传入线程 数据才会改变
         self.query_count = [0]
@@ -860,12 +969,13 @@ class MainWindow(BaseWindow):
         self.serial_manager.finished_signal.connect(self.close_csv_file)
         self.serial_manager.state_signal.connect(self.on_query_state)
         self.serial_manager.progress_signal.connect(self.on_task_progress)
+        self.serial_manager.device_elapsed.connect(self._on_query_device_elapsed)
 
         # 在这里登记任务（而不是等线程跑起来）：保证「中断任务」从第一秒就可用
         GLOBAL_TASK.begin(query_type, self.getdevice_num, list(devices_to_process))
         self.control_panel.set_resume_available(False)
         self._set_task_status(
-            f"任务：{self.query_presenter.query_type_text(query_type)} 0/{self.getdevice_num}")
+            f"任务：{self._batch_label(query_type)} 0/{self.getdevice_num}")
         self._task_started_at = time.monotonic()
         self._task_started_wall = datetime.now()
         self.serial_manager.start()
@@ -888,13 +998,16 @@ class MainWindow(BaseWindow):
             self.log(message, is_warning="已通过协议" not in message)
             return
         if state == SerialQueryManager.STATE_OFFLINE:
-            self.log(f"设备 {device_id} 当前离线/不可达，本轮已跳过"
+            elapsed = getattr(self, '_query_device_elapsed', {}).pop(device_id, None)
+            suffix = (f"（耗时 {self._format_duration(elapsed)}）"
+                      if elapsed is not None else "")
+            self.log(f"设备 {device_id} 当前离线/不可达，本轮已跳过{suffix}"
                      f"（任务结束后会自动再试一次）", is_warning=True)
             return
         if state.startswith("ADB:"):
             status = state.split(":", 1)[1]
             self.device_list_view.update_device_info_field(device_id, 'adb_status', status)
-            for info in self.devices:
+            for info in (self.devices or []):
                 if info.get('id') == device_id:
                     info['adb_status'] = status
                     break
@@ -906,7 +1019,7 @@ class MainWindow(BaseWindow):
                 if isinstance(info, dict):
                     for field, value in info.items():
                         self.device_list_view.update_device_info_field(device_id, field, value)
-                    for info_item in self.devices:
+                    for info_item in (self.devices or []):
                         if info_item.get('id') == device_id:
                             info_item.update(info)
                             break
@@ -914,7 +1027,7 @@ class MainWindow(BaseWindow):
                 logger.warning("[MainWindow] 解析 INFO_REFRESH 失败: %s", e)
 
     def close_csv_file(self, query_count):
-        """关闭csv文件并显示汇总"""
+        """关闭csv文件并显示汇总（进度停在已处理台数，失败设备列 ID 与原因）。"""
         if query_count == self.getdevice_num:
             if self.switch_log_file:
                 self.switch_log_file.close()
@@ -926,11 +1039,16 @@ class MainWindow(BaseWindow):
             offline = list(getattr(self.serial_manager, 'offline_devices', []) or [])
             elapsed = self._task_elapsed()
             duration_text = self._task_duration_text(elapsed)
+            progress_done, progress_total = getattr(
+                self, '_last_query_progress', (0, self.getdevice_num))
+            done = max(int(snapshot.get('done') or 0), int(progress_done or 0))
+            total = int(progress_total or snapshot.get('total') or self.getdevice_num)
+            label = self._batch_label(self.current_query_type or snapshot.get('label') or '')
             if remaining and snapshot.get('stopped'):
                 # 被中断：明确告知完成了多少、还剩多少、怎么续跑
                 self.log(
-                    f"任务已中断：完成 {snapshot['done']}/{snapshot['total']} 台，"
-                    f"剩余 {len(remaining)} 台未执行，耗时 {duration_text} "
+                    f"任务已中断：已处理 {done}/{total} 台，"
+                    f"剩余 {len(remaining)} 台未执行，总耗时 {duration_text} "
                     f"—— 可点击「继续执行上一个任务」从断点继续",
                     is_warning=True, stamp=True)
             elif offline:
@@ -950,19 +1068,29 @@ class MainWindow(BaseWindow):
                     elapsed=duration_text,
                     offline=offline,
                 )
+            # 失败设备明细：结束汇总里明确列出 ID 与原因
+            failed_reasons = getattr(self, '_query_failed_reasons', {})
+            for device_id in dict.fromkeys(self.failed_devices):
+                reason = failed_reasons.get(device_id, "未知原因")
+                self.log(f"失败设备：{device_id} - {reason}", is_error=True)
             self.control_panel.set_resume_available(bool(remaining), len(remaining))
+            success_count = len(self.successful_devices)
+            fail_count = len(self.failed_devices)
             if snapshot.get('stopped'):
-                status_text = (f"任务：已中断（{snapshot['done']}/{snapshot['total']}，"
-                               f"剩余 {len(remaining)} 台，耗时 {elapsed}）")
+                status_text = (f"任务：{label} 已中断 {done}/{total}"
+                               f"（剩余 {len(remaining)} 台，耗时 {elapsed}）")
             elif offline:
-                status_text = (f"任务：完成 {snapshot['done']}/{snapshot['total']}，"
-                               f"{len(offline)} 台离线未完成（耗时 {elapsed}）")
+                status_text = (f"任务：{label} 完成 {done}/{total}"
+                               f"（{len(offline)} 台离线未完成，耗时 {elapsed}）")
             else:
-                status_text = f"任务：已完成（{snapshot['total']} 台，耗时 {elapsed}）"
+                status_text = (f"任务：{label} 完成 {done}/{total}"
+                               f"（成功 {success_count}，失败 {fail_count}，耗时 {elapsed}）")
             self._set_task_status(status_text, is_warning=bool(remaining))
             self._task_started_at = None
             self._task_started_wall = None
+            getattr(self, '_query_device_elapsed', {}).clear()
             self.control_panel.set_task_running(self._other_tasks_running())
+            self._sync_background_discovery()
 
     def _task_elapsed(self):
         """当前任务已耗时；没记录开始时间时返回「未知」。"""
@@ -989,6 +1117,13 @@ class MainWindow(BaseWindow):
         """任务状态统一显示在**左下角状态栏**（与系统运行状态合并，不再单独占一行）。"""
         self.statusBar().setStyleSheet("color: #e67e22;" if is_warning else "")
         self.update_status_bar(text)
+
+    @staticmethod
+    def _batch_label(query_type):
+        """批量任务在状态栏/日志里的统一名称（如 all → 查询全部）。"""
+        if query_type == "all":
+            return "查询全部"
+        return QueryResultPresenter.query_type_text(query_type)
 
     def _other_tasks_running(self):
         """除串行查询外，其它耗时任务是否还在跑。"""
@@ -1021,18 +1156,22 @@ class MainWindow(BaseWindow):
             f"剩余 {len(remaining)} 台，可点击「继续执行上一个任务」从断点继续", stamp=True)
 
     def on_task_progress(self, done, total):
-        """任务管理器每完成一台就回报：刷新「正在执行 x/y」提示。"""
+        """任务管理器每完成一台就回报：状态栏显示统一进度 ``名称 x/y``。"""
+        self._last_query_progress = (int(done), int(total))
         snapshot = GLOBAL_TASK.snapshot()
-        op_text = self.query_presenter.query_type_text(
+        label = self._batch_label(
             snapshot.get('label') or self.current_query_type or '')
         current = snapshot.get('current') or ''
         suffix = f"（当前：{current}）" if current else ""
         if snapshot.get('stopped'):
             self._set_task_status(
-                f"任务：{op_text} 正在中断… 已完成 {done}/{total}{suffix}", is_warning=True)
+                f"任务：{label} {done}/{total}（正在中断…）{suffix}", is_warning=True)
         else:
-            self._set_task_status(
-                f"任务：{op_text} 执行中 {done}/{total}{suffix}")
+            self._set_task_status(f"任务：{label} {done}/{total}{suffix}")
+
+    def _on_query_device_elapsed(self, device_id, elapsed):
+        """记录单台查询耗时（主线程槽），供结果日志/异常日志并入同一行。"""
+        self._query_device_elapsed[device_id] = elapsed
 
     def interrupt_tasks(self):
         """中断**所有**正在执行的耗时任务（不关闭应用、不强杀线程）。
@@ -1048,7 +1187,10 @@ class MainWindow(BaseWindow):
             acted.append("查询/控制任务")
         if self.enable_adb_worker and self.enable_adb_worker.isRunning():
             self.enable_adb_worker.stop()
-            acted.append("批量开启ADB")
+            acted.append("批量开关ADB")
+        if self.enable_ssh_worker and self.enable_ssh_worker.isRunning():
+            self.enable_ssh_worker.stop()
+            acted.append("批量开关SSH")
         if self.clear_history_worker and self.clear_history_worker.isRunning():
             self.clear_history_worker.stop()
             acted.append("清理历史数据")
@@ -1075,9 +1217,11 @@ class MainWindow(BaseWindow):
         if monitoring:
             self.stop_monitor()
         if "查询/控制任务" in acted:
+            done, total = getattr(self, '_last_query_progress', (0, summary.get('total', 0)))
+            done = max(done, int(summary.get('done') or 0))
+            label = self._batch_label(summary.get('label') or '')
             self._set_task_status(
-                f"任务：{self.query_presenter.query_type_text(summary.get('label') or '')}"
-                f" 正在中断… 已完成 {summary['done']}/{summary['total']}", is_warning=True)
+                f"任务：{label} {done}/{total}（正在中断…）", is_warning=True)
         else:
             self._set_task_status(
                 f"任务：正在中断（{'、'.join(acted)}）", is_warning=True)
@@ -1109,12 +1253,17 @@ class MainWindow(BaseWindow):
         self.query_selected(query_type, devices_override=devices)
 
     def on_query_result(self, device_id, results):
-        """处理查询结果"""
-        success = self.query_presenter.present(device_id, results)
+        """处理查询结果（单设备耗时并入标题行，失败记录原因）"""
+        elapsed = getattr(self, '_query_device_elapsed', {}).pop(device_id, None)
+        elapsed_text = self._format_duration(elapsed) if elapsed is not None else None
+        success = self.query_presenter.present(device_id, results, elapsed=elapsed_text)
         if success:
             self.successful_devices.append(device_id)
         else:
             self.failed_devices.append(device_id)
+            if not hasattr(self, '_query_failed_reasons'):
+                self._query_failed_reasons = {}
+            self._query_failed_reasons[device_id] = self.query_presenter.failure_reason(results)
         # 「不适用」（如 Linux 设备无播放器概念 → 启动次数无法获取）单独记录，不计入失败
         fields = QueryResultPresenter.not_applicable_fields(results)
         if fields:
@@ -1167,9 +1316,15 @@ class MainWindow(BaseWindow):
         self._export_cached_query_results(target)
     
     def on_query_error(self, device_id, error_msg):
-        """处理查询错误"""
+        """处理查询错误（记录失败原因并带耗时）"""
+        elapsed = getattr(self, '_query_device_elapsed', {}).pop(device_id, None)
+        suffix = (f"（耗时 {self._format_duration(elapsed)}）"
+                  if elapsed is not None else "")
         self.failed_devices.append(device_id)
-        self.log(error_msg, is_error=True)
+        if not hasattr(self, '_query_failed_reasons'):
+            self._query_failed_reasons = {}
+        self._query_failed_reasons[device_id] = error_msg
+        self.log(f"{error_msg}{suffix}", is_error=True)
 
 
     def on_monitor_result(self, device_data):
@@ -1190,10 +1345,10 @@ class MainWindow(BaseWindow):
         except Exception as e:
             self.log(f"自动导出Excel失败: {str(e)}", is_error=True)
 
-    def log(self, message, is_error=False, is_warning=False, stamp=False):
+    def log(self, message, is_error=False, is_warning=False, stamp=True):
         """记录日志，支持错误(红色)、警告(橙色)和正常(黑色)消息。
 
-        ``stamp=True`` 时行首带系统时间（用于设备上下线、任务开始/结束等关键节点）。
+        统一走 ``stamp`` 机制：默认行首带系统时间（所有关键步骤/批量任务日志一致）。
         """
         self.result_display_view.log(message, is_error, is_warning, stamp)
         
@@ -1354,35 +1509,73 @@ class MainWindow(BaseWindow):
             return
 
         devices = [(info['id'], info.get('ip', ''), info.get('password', '')) for info in selected]
+        self._program_export_started_at = time.monotonic()
+        self._program_export_done = 0
+        self._program_export_total = len(devices)
+        self._program_export_failures = {}
+        self._program_export_device_elapsed = {}
         self.log(f"开始导出 {len(devices)} 台设备的节目 → {folder}（每台设备一个子目录）", stamp=True)
         self.program_export_worker = ProgramExportWorker(devices, folder, self)
-        self.program_export_worker.progress.connect(self.log)
+        self.program_export_worker.progress_count.connect(self.on_program_export_progress)
+        self.program_export_worker.device_elapsed.connect(self._on_program_export_elapsed)
         self.program_export_worker.item_done.connect(self.on_program_export_item)
         self.program_export_worker.finished_all.connect(self.on_program_export_finished)
+        self.program_export_worker.finished.connect(self.program_export_worker.deleteLater)
         self.program_export_worker.start()
         self.control_panel.set_task_running(True)
-        self._set_task_status(f"任务：节目导出 0/{len(devices)}")
+        self._set_task_status(f"任务：导出节目 0/{len(devices)}")
+
+    def on_program_export_progress(self, done, total):
+        """节目导出进度（主线程槽）：状态栏 ``导出节目 x/y``。"""
+        self._program_export_done = int(done)
+        self._program_export_total = int(total)
+        if self._closing:
+            return
+        self._set_task_status(f"任务：导出节目 {done}/{total}")
+
+    def _on_program_export_elapsed(self, device_id, elapsed):
+        self._program_export_device_elapsed[device_id] = elapsed
 
     def on_program_export_item(self, device_id, success, message):
-        """单台导出结果（成功为本地路径 + 大小，失败为具体阶段原因）。"""
-        self.log(f"{'✅' if success else '❌'} {message}", is_error=not success)
-        if success:
-            self._set_task_status(f"任务：节目导出（{device_id} 完成）")
+        """单台导出结果（成功为本地路径 + 大小，失败为具体阶段原因）；耗时并入同一行。"""
+        elapsed = getattr(self, '_program_export_device_elapsed', {}).get(device_id)
+        suffix = (f"（耗时 {self._format_duration(elapsed)}）"
+                  if elapsed is not None else "")
+        if not success:
+            if not hasattr(self, '_program_export_failures'):
+                self._program_export_failures = {}
+            self._program_export_failures[device_id] = message
+        self.log(f"{'✅' if success else '❌'} {message}{suffix}", is_error=not success)
 
     def on_program_export_finished(self, packages):
-        """导出结束：有解析结果就开窗口，否则明确告知原因。"""
+        """导出结束：汇总进度/耗时/失败设备，有解析结果再开窗口。"""
         worker, self.program_export_worker = self.program_export_worker, None
-        if worker is not None:
-            worker.deleteLater()
-        self.control_panel.set_task_running(bool(GLOBAL_TASK.is_active or self._other_tasks_running()))
+        interrupted = bool(worker is not None and getattr(worker, "was_stopped", False))
+        done = int(getattr(self, "_program_export_done", 0) or 0)
+        total = int(getattr(self, "_program_export_total", 0) or 0)
+        failures = dict(getattr(self, "_program_export_failures", {}) or {})
+        ok_count = max(0, done - len(failures))
+        elapsed = self._format_elapsed_since(self._program_export_started_at)
+        self._program_export_started_at = None
         parsed = [pkg for pkg in (packages or []) if pkg is not None]
-        if not parsed:
+        state = "已中断" if interrupted else "完成"
+        self.log(
+            f"节目导出{state}：已处理 {done}/{total} 台，成功 {ok_count}，"
+            f"失败 {len(failures)}，总耗时 {elapsed}",
+            is_warning=interrupted or bool(failures), stamp=True)
+        for device_id, reason in failures.items():
+            self.log(f"导出失败设备：{device_id} - {reason}", is_error=True)
+        if parsed:
+            self.log(f"节目导出解析成功：{len(parsed)} 个节目包", stamp=True)
+        else:
             self.log("节目导出结束：没有可展示的解析结果（见上方失败原因）", is_warning=True)
-            self._set_task_status("任务：节目导出结束")
-            return
-        self.log(f"节目导出完成，解析成功 {len(parsed)} 个节目包", stamp=True)
-        self._set_task_status(f"任务：节目导出完成（{len(parsed)} 个包已解析）")
-        ProgramParseDialog(parsed, parent=self).exec()
+        self._set_task_status(
+            f"任务：导出节目 {state} {done}/{total}"
+            f"（成功 {ok_count}，失败 {len(failures)}，耗时 {elapsed}）",
+            is_warning=interrupted or bool(failures))
+        self.control_panel.set_task_running(self._any_task_running())
+        if parsed:
+            ProgramParseDialog(parsed, parent=self).exec()
 
     def preview_screenshot(self):
         """截图预览（单台）：有存档直接显示，没有存档则协议抓一张。
@@ -1520,13 +1713,13 @@ class MainWindow(BaseWindow):
         devices = [(info.get('id', ''), info.get('ip', '')) for info in selected]
         worker = ProtocolProbeWorker(token, devices, self)
         worker.done.connect(self._on_protocol_probe_done)
-        worker.finished.connect(lambda w=worker: self._release_protocol_probe(w))
+        worker.finished.connect(self._on_protocol_probe_finished)
         self._protocol_probe_workers.add(worker)
         worker.start()
 
     def _on_protocol_probe_done(self, token, results):
         """后台探测完成：按当前选择套用结果直接启用/置灰（不再重复探测）。"""
-        if token != self._protocol_probe_token:
+        if self._closing or token != self._protocol_probe_token:
             return
         if self._protocol_send_running or (
                 self.protocol_program_worker is not None
@@ -1556,8 +1749,16 @@ class MainWindow(BaseWindow):
             values[device_id] = value
         self._apply_protocol_availability(selected, values)
 
+    def _on_protocol_probe_finished(self):
+        """探测线程真正退出后（built-in finished 队列回调）在主线程回收。"""
+        worker = self.sender()
+        if worker is not None:
+            self._release_protocol_probe(worker)
+
     def _release_protocol_probe(self, worker):
-        self._protocol_probe_workers.discard(worker)
+        for existing in list(self._protocol_probe_workers):
+            if existing is worker or existing == worker:
+                self._protocol_probe_workers.discard(existing)
         worker.deleteLater()
 
     def protocol_send_program(self):
@@ -1590,37 +1791,64 @@ class MainWindow(BaseWindow):
         self._protocol_send_done = 0
         self._protocol_send_ok = 0
         self._protocol_send_running = True
+        self._protocol_send_started_at = time.monotonic()
+        self._protocol_send_failures = {}
+        self._protocol_send_device_elapsed = {}
         self.protocol_program_worker = ProtocolProgramWorker(devices, self)
-        self.protocol_program_worker.progress.connect(self.log)
+        self.protocol_program_worker.progress_count.connect(self.on_protocol_program_progress)
+        self.protocol_program_worker.device_elapsed.connect(self._on_protocol_program_elapsed)
         self.protocol_program_worker.item_done.connect(self.on_protocol_program_item)
         self.protocol_program_worker.finished_all.connect(self.on_protocol_program_finished)
+        self.protocol_program_worker.finished.connect(self.protocol_program_worker.deleteLater)
         self.protocol_program_worker.start()
         self._refresh_protocol_send_enabled()
         self.control_panel.set_task_running(True)
         self._set_task_status(f"任务：协议发送节目 0/{len(devices)}")
 
+    def on_protocol_program_progress(self, done, total):
+        """协议发送进度（主线程槽）：状态栏 ``协议发送节目 x/y``。"""
+        self._protocol_send_done = int(done)
+        self._protocol_send_total = int(total)
+        if self._closing:
+            return
+        self._set_task_status(f"任务：协议发送节目 {done}/{total}")
+
+    def _on_protocol_program_elapsed(self, device_id, elapsed):
+        self._protocol_send_device_elapsed[device_id] = elapsed
+
     def on_protocol_program_item(self, device_id, success, message):
-        """单台协议发送结果。"""
-        self._protocol_send_done += 1
-        if success:
-            self._protocol_send_ok += 1
-        self.log(f"{'✅' if success else '❌'} {message}", is_error=not success)
-        self._set_task_status(
-            f"任务：协议发送节目 {self._protocol_send_done}/{self._protocol_send_total}")
+        """单台协议发送结果（耗时并入同一行，失败记录原因）。"""
+        elapsed = getattr(self, '_protocol_send_device_elapsed', {}).get(device_id)
+        suffix = (f"（耗时 {self._format_duration(elapsed)}）"
+                  if elapsed is not None else "")
+        if not success:
+            if not hasattr(self, '_protocol_send_failures'):
+                self._protocol_send_failures = {}
+            self._protocol_send_failures[device_id] = message
+        self.log(f"{'✅' if success else '❌'} {message}{suffix}", is_error=not success)
 
     def on_protocol_program_finished(self, ok_count, total):
-        """协议发送任务结束：恢复按钮并汇总。"""
+        """协议发送任务结束：总耗时/失败设备汇总，恢复按钮。"""
         self._protocol_send_running = False
         worker, self.protocol_program_worker = self.protocol_program_worker, None
         interrupted = bool(worker is not None and worker.was_stopped)
-        if worker is not None:
-            worker.deleteLater()
-        suffix = "（已中断，未轮到的设备未发送）" if interrupted else ""
-        self.log(f"协议发送节目完成：成功 {ok_count}/{total}{suffix}", stamp=True)
+        done = int(getattr(self, "_protocol_send_done", 0) or 0)
+        total = int(getattr(self, "_protocol_send_total", 0) or total or 0)
+        failures = dict(getattr(self, "_protocol_send_failures", {}) or {})
+        elapsed = self._format_elapsed_since(self._protocol_send_started_at)
+        self._protocol_send_started_at = None
+        state = "已中断" if interrupted else "完成"
+        self.log(
+            f"协议发送节目{state}：已处理 {done}/{total} 台，成功 {ok_count}，"
+            f"失败 {len(failures)}，总耗时 {elapsed}",
+            is_warning=interrupted or bool(failures), stamp=True)
+        for device_id, reason in failures.items():
+            self.log(f"协议发送失败设备：{device_id} - {reason}", is_error=True)
         self._set_task_status(
-            f"任务：协议发送节目完成（成功 {ok_count}/{total}）{suffix}",
-            is_warning=bool(interrupted or ok_count < total))
-        self.control_panel.set_task_running(bool(GLOBAL_TASK.is_active or self._other_tasks_running()))
+            f"任务：协议发送节目 {state} {done}/{total}"
+            f"（成功 {ok_count}，失败 {len(failures)}，耗时 {elapsed}）",
+            is_warning=bool(interrupted or failures or ok_count < total))
+        self.control_panel.set_task_running(self._any_task_running())
         self._refresh_protocol_send_enabled()
 
     def clear_history_data(self):
@@ -1651,6 +1879,7 @@ class MainWindow(BaseWindow):
         self.clear_history_worker = ClearHistoryWorker(plan, self)
         self.clear_history_worker.item_done.connect(self.on_clear_history_item)
         self.clear_history_worker.finished_signal.connect(self.on_clear_history_finished)
+        self.clear_history_worker.finished.connect(self.clear_history_worker.deleteLater)
         self.clear_history_worker.start()
         self.control_panel.set_task_running(True)
         self._set_task_status(f"任务：清理历史数据中（{summary['items']} 个条目）")
@@ -1705,6 +1934,9 @@ class MainWindow(BaseWindow):
                 return
         
         self._closing = True
+        debounce = getattr(self, '_dev_type_debounce', None)
+        if debounce is not None:
+            debounce.stop()
         self.stop_monitor()
         self.refresh_controller.stop()
         self.background_discovery.stop()
@@ -1713,7 +1945,7 @@ class MainWindow(BaseWindow):
             worker, self.monitor_check_worker = self.monitor_check_worker, None
             for signal, slot in (
                     (worker.progress_signal, self.on_monitor_check_progress),
-                    (worker.log_signal, self.log),
+                    (worker.log_signal, self._record_first_check_log),
                     (worker.finished_signal, self.on_monitor_check_finished)):
                 try:
                     signal.disconnect(slot)
@@ -1725,10 +1957,10 @@ class MainWindow(BaseWindow):
         # 查询线程若不在此停下，窗口销毁时它还在跑 → QThread 被析构 → 进程崩溃
         if self.serial_manager and self.serial_manager.isRunning():
             self.serial_manager.stop()
-            self.serial_manager.wait(5000)
+            self.serial_manager.wait()
         # 查询期间异步拉起的设备信息刷新线程同样要等它收尾
         try:
-            SerialQueryManager.stop_refreshers(3000)
+            SerialQueryManager.stop_refreshers(None)
         except Exception:  # pylint: disable=broad-except
             pass
         if self.enable_adb_worker and self.enable_adb_worker.isRunning():
@@ -1736,35 +1968,40 @@ class MainWindow(BaseWindow):
             self.enable_adb_worker.wait()
         if self.enable_ssh_worker and self.enable_ssh_worker.isRunning():
             self.enable_ssh_worker.stop()
-            self.enable_ssh_worker.wait(5000)
+            self.enable_ssh_worker.wait()
         if self.clear_history_worker and self.clear_history_worker.isRunning():
-            self.clear_history_worker.wait(5000)
+            self.clear_history_worker.stop()
+            self.clear_history_worker.wait()
         if self.program_export_worker and self.program_export_worker.isRunning():
             self.program_export_worker.stop()
-            self.program_export_worker.wait(5000)
+            self.program_export_worker.wait()
         if self.protocol_program_worker and self.protocol_program_worker.isRunning():
             self.protocol_program_worker.stop()
-            self.protocol_program_worker.wait(5000)
+            self.protocol_program_worker.wait()
         for worker in list(self._protocol_probe_workers):
             try:
-                worker.wait(3000)
+                if worker.isRunning():
+                    worker.stop()
+                    worker.wait()
             except Exception:  # pylint: disable=broad-except
                 pass
+        self._ssh_status_timer.stop()
+        if self._ssh_status_worker is not None:
+            worker, self._ssh_status_worker = self._ssh_status_worker, None
+            try:
+                if worker.isRunning():
+                    worker.stop()
+                    worker.wait()
+            except Exception:  # pylint: disable=broad-except
+                pass
+        if self._update_worker and self._update_worker.isRunning():
+            self._update_worker.wait()
+        # 所有可能占用 SSH 连接池的 worker 都退出后再关闭共享连接池
         try:
             from service import ssh_service
             ssh_service.close_all()
         except Exception:  # pylint: disable=broad-except
             pass
-        self._ssh_status_timer.stop()
-        if self._ssh_status_worker is not None:
-            worker, self._ssh_status_worker = self._ssh_status_worker, None
-            try:
-                worker.stop()
-                worker.wait(3000)
-            except Exception:  # pylint: disable=broad-except
-                pass
-        if self._update_worker and self._update_worker.isRunning():
-            self._update_worker.wait(3000)
         event.accept()
     
     def open_comm_manager(self):
@@ -1821,6 +2058,17 @@ class MainWindow(BaseWindow):
         - 勾选且目标非空：按 IP / 区间 / CIDR / 组合定向扫描（广播兜底）。
         手动找卡设置在「通信管理」弹窗内维护并持久化。
         """
+        if getattr(self, '_closing', False):
+            return
+        timer = getattr(self, '_dev_type_debounce', None)
+        if timer is not None:
+            timer.stop()
+        if self._any_task_running():
+            self.log("任务进行中，暂不能刷新设备列表（请等待任务结束或先中断任务）",
+                     is_warning=True)
+            if not self.refresh_controller.is_busy():
+                self.control_panel.set_scan_running(False)
+            return
         manual_on = bool(self._manual_find_enabled)
         targets = self._manual_targets if manual_on else ""
         if manual_on and not targets:
@@ -1837,21 +2085,28 @@ class MainWindow(BaseWindow):
                          is_error=True)
                 self.control_panel.update_refresh_status(
                     f"目标格式错误：{exc}（填写范例见日志面板）", is_error=True)
+                if not self.refresh_controller.is_busy():
+                    self.control_panel.set_scan_running(False)
                 return
             self.log(f"手动找卡（定向扫描）：{targets}")
 
         try:
-            self.control_panel.refresh_button.setDisabled(True)
+            self.control_panel.set_scan_running(True)
             # 暂停后台心跳：避免与本次扫描的探测包相互干扰
             self.background_discovery.stop()
             self.devices = []
             self._discovered_count = 0
             self._filtered_devices = []
+            self._device_info_started = {}
+            self._device_info_logged = set()
+            self._refresh_started_at = time.monotonic()
+            self.log(f"开始扫描设备列表（设备类型: {self.control_panel.dev_type}）...")
             self.refresh_controller.refresh(self.control_panel.dev_type,
                                             targets if manual_on else None)
         except Exception as e:
             self.log(f"刷新设备列表失败: {str(e)}", is_error=True)
-            self.control_panel.refresh_button.setEnabled(True)
+            if not self.refresh_controller.is_busy():
+                self.control_panel.set_scan_running(False)
 
     def _refresh_adb_controls_enabled(self):
         """按选中设备刷新「开启/关闭 ADB」按钮：仅全部为 Android 时可用。"""
@@ -1924,22 +2179,49 @@ class MainWindow(BaseWindow):
         self.log(f"开始为 {len(targets)} 台 Android 设备{verb} ADB"
                  f"（协议 Set Development，{timer_desc}）...", stamp=True)
 
+        self._adb_action = action
+        self._adb_started_at = time.monotonic()
+        self._adb_done = 0
+        self._adb_total = len(targets)
+        self._adb_failures = {}
+        self._adb_device_elapsed = {}
         worker = AdbControlWorker(targets, action=action, timer_ms=timer_ms, parent=self)
-        worker.progress_signal.connect(self.log)
+        worker.progress_count.connect(self.on_adb_progress)
+        worker.device_elapsed.connect(self._on_adb_elapsed)
         worker.device_done.connect(self.on_adb_device_done)
         worker.finished_signal.connect(self.on_adb_finished)
+        worker.finished.connect(worker.deleteLater)
         self.enable_adb_worker = worker
         self.control_panel.set_adb_controls_enabled(False, "ADB 任务进行中…")
         worker.start()
         self.control_panel.set_task_running(True)
-        self._set_task_status(f"任务：批量{verb} ADB 中（{len(targets)} 台）")
+        self._set_task_status(f"任务：{verb} ADB 0/{len(targets)}")
+
+    def on_adb_progress(self, done, total):
+        """ADB 批量任务进度（主线程槽）：状态栏 ``开启/关闭 ADB x/y``。"""
+        self._adb_done = int(done)
+        self._adb_total = int(total)
+        if self._closing:
+            return
+        verb = "开启" if getattr(self, "_adb_action", "enable") == "enable" else "关闭"
+        self._set_task_status(f"任务：{verb} ADB {done}/{total}")
+
+    def _on_adb_elapsed(self, device_id, elapsed):
+        self._adb_device_elapsed[device_id] = elapsed
 
     def on_adb_device_done(self, device_id, ok, message):
-        """单台设备开/关 ADB 完成：刷新表格与内存数据。"""
-        action = getattr(self.enable_adb_worker, "action", "enable")
+        """单台设备开/关 ADB 完成：刷新表格与内存数据，耗时并入同一行。"""
+        action = getattr(self.enable_adb_worker, "action",
+                         getattr(self, "_adb_action", "enable"))
         verb = "开启" if action == "enable" else "关闭"
+        elapsed = getattr(self, '_adb_device_elapsed', {}).get(device_id)
+        suffix = (f"（耗时 {self._format_duration(elapsed)}）"
+                  if elapsed is not None else "")
         if not ok:
-            self.log(f"{device_id} {verb} ADB 失败 - {message}", is_error=True)
+            if not hasattr(self, '_adb_failures'):
+                self._adb_failures = {}
+            self._adb_failures[device_id] = message
+            self.log(f"{device_id} {verb} ADB 失败 - {message}{suffix}", is_error=True)
             return
         status = '开启' if action == "enable" else '未开启'
         self.device_list_view.update_device_info_field(device_id, 'adb_status', status)
@@ -1951,24 +2233,34 @@ class MainWindow(BaseWindow):
                 break
         from service.adb_device_manager import ADBDeviceManager
         ADBDeviceManager.set_cached_status(device_id, status)
-        self.log(f"{device_id} {verb} ADB 成功 - {message}")
+        self.log(f"{device_id} {verb} ADB 成功 - {message}{suffix}")
 
     def on_adb_finished(self, ok_count, total):
-        """ADB 开/关任务结束：恢复按钮并汇总结果。"""
+        """ADB 开/关任务结束：总耗时/失败设备汇总，恢复按钮。"""
         worker, self.enable_adb_worker = self.enable_adb_worker, None
-        action = getattr(worker, "action", "enable")
+        action = getattr(worker, "action", getattr(self, "_adb_action", "enable"))
         verb = "开启" if action == "enable" else "关闭"
-        interrupted = bool(worker and worker.was_stopped)
-        suffix = "（已中断，未轮到的设备未处理）" if interrupted else ""
-        self.log(f"{verb} ADB 完成：成功 {ok_count}/{total}{suffix}", stamp=True)
+        interrupted = bool(worker is not None and worker.was_stopped)
+        failures = dict(getattr(self, "_adb_failures", {}) or {})
+        done = max(int(getattr(self, "_adb_done", 0) or 0),
+                   int(ok_count) + len(failures))
+        total = int(getattr(self, "_adb_total", 0) or total or 0)
+        elapsed = self._format_elapsed_since(getattr(self, "_adb_started_at", None))
+        self._adb_started_at = None
+        state = "已中断" if interrupted else "完成"
+        self.log(
+            f"{verb} ADB {state}：已处理 {done}/{total} 台，成功 {ok_count}，"
+            f"失败 {len(failures)}，总耗时 {elapsed}",
+            is_warning=interrupted or bool(failures), stamp=True)
+        for device_id, reason in failures.items():
+            self.log(f"{verb} ADB 失败设备：{device_id} - {reason}", is_error=True)
+        self._set_task_status(
+            f"任务：{verb} ADB {state} {done}/{total}"
+            f"（成功 {ok_count}，失败 {len(failures)}，耗时 {elapsed}）",
+            is_warning=interrupted or bool(failures))
         self._refresh_adb_controls_enabled()
-        # 本任务刚结束，故只按「其它任务」判定按钮状态
-        self.control_panel.set_task_running(
-            bool(GLOBAL_TASK.is_active
-                 or (self.clear_history_worker and self.clear_history_worker.isRunning())
-                 or (self.monitor_thread and self.monitor_thread.isRunning())))
-        if not self._any_task_running():
-            self._set_task_status("任务：空闲")
+        # 本任务刚结束，故只按「其它任务」判定按钮状态（不改变能力判断）
+        self.control_panel.set_task_running(self._any_task_running())
 
     def _refresh_ssh_controls_enabled(self):
         """按选中设备刷新「开启/关闭 SSH」按钮：按设备类型分别判断（Android/Linux 混合可用）。"""
@@ -2043,22 +2335,49 @@ class MainWindow(BaseWindow):
         self.log(f"开始为 {len(targets)} 台设备{verb} SSH（{'；'.join(routes)}；{timer_desc}）...",
                  stamp=True)
 
+        self._ssh_action = action
+        self._ssh_started_at = time.monotonic()
+        self._ssh_done = 0
+        self._ssh_total = len(targets)
+        self._ssh_failures = {}
+        self._ssh_device_elapsed = {}
         worker = SshControlWorker(targets, action=action, timer_ms=timer_ms, parent=self)
-        worker.progress_signal.connect(self.log)
+        worker.progress_count.connect(self.on_ssh_progress)
+        worker.device_elapsed.connect(self._on_ssh_elapsed)
         worker.device_done.connect(self.on_ssh_device_done)
         worker.finished_signal.connect(self.on_ssh_finished)
+        worker.finished.connect(worker.deleteLater)
         self.enable_ssh_worker = worker
         self.control_panel.set_ssh_controls_enabled(False, "SSH 任务进行中…")
         worker.start()
         self.control_panel.set_task_running(True)
-        self._set_task_status(f"任务：批量{verb} SSH 中（{len(targets)} 台）")
+        self._set_task_status(f"任务：{verb} SSH 0/{len(targets)}")
+
+    def on_ssh_progress(self, done, total):
+        """SSH 批量任务进度（主线程槽）：状态栏 ``开启/关闭 SSH x/y``。"""
+        self._ssh_done = int(done)
+        self._ssh_total = int(total)
+        if self._closing:
+            return
+        verb = "开启" if getattr(self, "_ssh_action", "enable") == "enable" else "关闭"
+        self._set_task_status(f"任务：{verb} SSH {done}/{total}")
+
+    def _on_ssh_elapsed(self, device_id, elapsed):
+        self._ssh_device_elapsed[device_id] = elapsed
 
     def on_ssh_device_done(self, device_id, ok, message):
-        """单台设备开/关 SSH 完成：逐台明确提示成功或失败原因，并刷新 SSH 状态列。"""
-        action = getattr(self.enable_ssh_worker, "action", "enable")
+        """单台设备开/关 SSH 完成：逐台提示成功/失败原因并刷新 SSH 状态列（耗时同一行）。"""
+        action = getattr(self.enable_ssh_worker, "action",
+                         getattr(self, "_ssh_action", "enable"))
         verb = "开启" if action == "enable" else "关闭"
+        elapsed = getattr(self, '_ssh_device_elapsed', {}).get(device_id)
+        suffix = (f"（耗时 {self._format_duration(elapsed)}）"
+                  if elapsed is not None else "")
         if not ok:
-            self.log(f"{device_id} {verb} SSH 失败 - {message}", is_error=True)
+            if not hasattr(self, '_ssh_failures'):
+                self._ssh_failures = {}
+            self._ssh_failures[device_id] = message
+            self.log(f"{device_id} {verb} SSH 失败 - {message}{suffix}", is_error=True)
             self.control_panel.update_refresh_status(
                 f"{device_id} {verb} SSH 失败: {message}", is_error=True)
             return
@@ -2068,29 +2387,44 @@ class MainWindow(BaseWindow):
             if info.get('id') == device_id:
                 info['ssh_status'] = status
                 break
-        self.log(f"{device_id} {verb} SSH 成功 - {message}")
+        self.log(f"{device_id} {verb} SSH 成功 - {message}{suffix}")
         self.control_panel.update_refresh_status(f"{device_id} {verb} SSH 成功")
 
     def on_ssh_finished(self, ok_count, total):
-        """SSH 开/关任务结束：恢复按钮并汇总结果。"""
+        """SSH 开/关任务结束：总耗时/失败设备汇总，恢复按钮。"""
         worker, self.enable_ssh_worker = self.enable_ssh_worker, None
-        action = getattr(worker, "action", "enable")
+        action = getattr(worker, "action", getattr(self, "_ssh_action", "enable"))
         verb = "开启" if action == "enable" else "关闭"
-        interrupted = bool(worker and worker.was_stopped)
-        suffix = "（已中断，未轮到的设备未处理）" if interrupted else ""
-        self.log(f"{verb} SSH 完成：成功 {ok_count}/{total}{suffix}", stamp=True)
+        interrupted = bool(worker is not None and worker.was_stopped)
+        failures = dict(getattr(self, "_ssh_failures", {}) or {})
+        done = max(int(getattr(self, "_ssh_done", 0) or 0),
+                   int(ok_count) + len(failures))
+        total = int(getattr(self, "_ssh_total", 0) or total or 0)
+        elapsed = self._format_elapsed_since(getattr(self, "_ssh_started_at", None))
+        self._ssh_started_at = None
+        state = "已中断" if interrupted else "完成"
+        self.log(
+            f"{verb} SSH {state}：已处理 {done}/{total} 台，成功 {ok_count}，"
+            f"失败 {len(failures)}，总耗时 {elapsed}",
+            is_warning=interrupted or bool(failures), stamp=True)
+        for device_id, reason in failures.items():
+            self.log(f"{verb} SSH 失败设备：{device_id} - {reason}", is_error=True)
+        self._set_task_status(
+            f"任务：{verb} SSH {state} {done}/{total}"
+            f"（成功 {ok_count}，失败 {len(failures)}，耗时 {elapsed}）",
+            is_warning=interrupted or bool(failures))
         self._refresh_ssh_controls_enabled()
         self.control_panel.set_task_running(self._any_task_running())
-        if not self._any_task_running():
-            self._set_task_status("任务：空闲")
 
     def on_discovery_completed(self, stats):
         """找卡阶段完成：单独输出一条带时间戳的发现阶段统计日志。"""
         stats = stats if isinstance(stats, dict) else {}
+        elapsed_text = self._format_elapsed_since(
+            getattr(self, '_refresh_started_at', None))
         self.log(
             f"设备发现完成：发现 {stats.get('found', 0)} 台，"
             f"入队 {stats.get('queued', 0)} 台，"
-            f"过滤 {stats.get('filtered', 0)} 台",
+            f"过滤 {stats.get('filtered', 0)} 台，耗时 {elapsed_text}",
             stamp=True)
 
     def on_device_found(self, device_id, ip):
@@ -2109,6 +2443,7 @@ class MainWindow(BaseWindow):
             return
         if self.devices is None:
             self.devices = []
+        self._device_info_started.setdefault(device_id, time.monotonic())
         info = self._placeholder_device(device_id, ip)
         self.devices.append(info)
         self.device_list_view.add_or_update_device(info)
@@ -2147,7 +2482,16 @@ class MainWindow(BaseWindow):
                 break
         else:
             self.devices.append(dict(device_info))
-        if device_info.get('id') in self.device_list_view.get_selected_devices():
+        device_id = device_info['id']
+        logged = getattr(self, '_device_info_logged', None)
+        if logged is not None and device_id not in logged:
+            logged.add(device_id)
+            started = getattr(self, '_device_info_started', {}).get(
+                device_id, getattr(self, '_refresh_started_at', None))
+            elapsed_text = self._format_elapsed_since(started)
+            self.log(f"设备 {device_id} ({device_info.get('ip', '')}) "
+                     f"信息获取完成（耗时 {elapsed_text}）")
+        if device_id in self.device_list_view.get_selected_devices():
             self._refresh_device_capabilities()
         if self._ssh_column_visible() and device_info.get('ssh_status') is None:
             self._schedule_ssh_status_readback(800)
@@ -2209,16 +2553,17 @@ class MainWindow(BaseWindow):
         self._ssh_status_token += 1
         token = self._ssh_status_token
         worker = SshStatusWorker(devices, parent=self)
-        worker.device_status.connect(
-            lambda device_id, status, t=token: self._on_ssh_status_readback(
-                device_id, status, t))
-        worker.finished_all.connect(
-            lambda t=token: self._on_ssh_status_readback_finished(t))
+        worker._controller_token = token  # pylint: disable=protected-access
+        worker.device_status.connect(self._on_ssh_status_readback)
+        worker.finished_all.connect(self._on_ssh_status_readback_finished)
+        worker.finished.connect(worker.deleteLater)
         self._ssh_status_worker = worker
         worker.start()
 
-    def _on_ssh_status_readback(self, device_id, status, token):
+    def _on_ssh_status_readback(self, device_id, status, token=None):
         """回读结果到达：仅当仍属当前轮次时写入设备列表 SSH 列。"""
+        if token is None:
+            token = getattr(self.sender(), '_controller_token', None)
         if self._closing or token != self._ssh_status_token:
             return
         self.device_list_view.update_device_info_field(device_id, 'ssh_status', status)
@@ -2227,10 +2572,12 @@ class MainWindow(BaseWindow):
                 info['ssh_status'] = status
                 break
 
-    def _on_ssh_status_readback_finished(self, _token):
-        worker, self._ssh_status_worker = self._ssh_status_worker, None
-        if worker is not None:
-            worker.deleteLater()
+    def _on_ssh_status_readback_finished(self, _token=None):
+        worker = self._ssh_status_worker
+        sender = self.sender()
+        if worker is not None and sender is not None and sender is not worker:
+            return
+        self._ssh_status_worker = None
         if self._closing:
             return
         if self._ssh_status_pending:
@@ -2238,9 +2585,11 @@ class MainWindow(BaseWindow):
             self._schedule_ssh_status_readback()
 
     def _sync_background_discovery(self):
-        """按「监控是否运行」决定后台心跳的启停（监控运行时不跑）。"""
+        """按「监控/扫描是否运行」决定后台心跳的启停（两者运行时都不跑）。"""
         monitoring = bool(self.monitor_thread and self.monitor_thread.isRunning())
-        if BACKGROUND_DISCOVERY_ENABLED and not monitoring and self.devices:
+        if (BACKGROUND_DISCOVERY_ENABLED and not monitoring and self.devices
+                and not self.refresh_controller.is_busy()
+                and not getattr(self, '_closing', False)):
             self.background_discovery.set_filter(self._is_supported_device)
             self.background_discovery.start()
         else:
@@ -2255,6 +2604,12 @@ class MainWindow(BaseWindow):
 
         （旧实现是触发 `refresh_device_list()` 全量重扫 → 11 台重新取一遍，约 8s。）
         """
+        if getattr(self, '_closing', False):
+            return
+        if self.refresh_controller.is_busy():
+            # 手动/定时扫描进行中：以本轮扫描的最终清单为准，心跳旧差分不得改表
+            logger.info("设备列表扫描进行中，忽略后台心跳变更")
+            return
         parts = []
         if added:
             parts.append("上线 " + ", ".join(f"{dev}({ip})" for dev, ip in added))
@@ -2262,13 +2617,25 @@ class MainWindow(BaseWindow):
             parts.append("下线 " + ", ".join(f"{dev}({ip})" for dev, ip in removed))
         self.log("- " + "；".join(parts), stamp=True)
 
+        started_map = getattr(self, '_device_info_started', None)
+        if started_map is None:
+            started_map = self._device_info_started = {}
+        logged_set = getattr(self, '_device_info_logged', None)
+        if logged_set is None:
+            logged_set = self._device_info_logged = set()
         for device_id, _ip in removed:
             if self.device_list_view.remove_device(device_id):
                 self.devices = [d for d in (self.devices or []) if d.get('id') != device_id]
+                started_map.pop(device_id, None)
+                logged_set.discard(device_id)
                 logger.info("设备: %s 下线", device_id)
 
         if added:
             # 仅对新增设备补全信息（并行、逐台回报 → 插入/更新该行）
+            now = time.monotonic()
+            for device_id, _ip in added:
+                started_map[device_id] = now
+                logged_set.discard(device_id)
             self.refresh_controller.fetch_device_info(added)
 
         self._refresh_device_capabilities()
@@ -2281,11 +2648,24 @@ class MainWindow(BaseWindow):
         # 状态标签只有一行：取首行，避免长文本被截断
         first_line = (error_msg or "设备查找失败").splitlines()[0]
         self.control_panel.update_refresh_status(first_line, is_error=True)
-        self.control_panel.refresh_button.setEnabled(True)
+        if not self.refresh_controller.is_busy():
+            self.control_panel.set_scan_running(False)
+            if not self._any_task_running():
+                self.control_panel.refresh_button.setEnabled(True)
 
     def on_refresh_finished(self):
-        """设备查找线程结束：恢复刷新按钮。"""
-        self.control_panel.refresh_button.setEnabled(True)
+        """当前代次扫描+补全全部结束：恢复按钮与后台心跳。"""
+        if self.refresh_controller.is_busy():
+            return
+        if getattr(self, '_closing', False):
+            return
+        timer = getattr(self, '_dev_type_debounce', None)
+        if timer is not None and timer.isActive():
+            return
+        self.control_panel.set_scan_running(False)
+        if not self._any_task_running():
+            self.control_panel.refresh_button.setEnabled(True)
+        self._sync_background_discovery()
 
     # ---------------------------------------------------------------- 自动更新
     #
@@ -2325,6 +2705,7 @@ class MainWindow(BaseWindow):
         self._update_worker = worker
         worker.result_ready.connect(self._on_startup_update_result)
         worker.failed.connect(self._on_startup_update_failed)
+        worker.finished.connect(worker.deleteLater)
         worker.start()
 
     def _on_startup_update_failed(self, message):

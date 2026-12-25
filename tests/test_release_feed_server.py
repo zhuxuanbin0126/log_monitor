@@ -177,3 +177,22 @@ def test_publish_helper_collects_entries_without_pycache(tmp_path):
 
     version = publisher.read_config_version(ROOT)
     assert publisher.VERSION_RE.match(version)
+
+
+def test_publish_latest_installer_links_are_stable():
+    publisher = _publisher()
+    zip_entry = (Path("unused"), "log_monitor_1.0.7.5_win64.zip")
+    setup = Path("unused") / "log_monitor-1.0.7.5-setup.exe"
+    links = publisher.latest_installer_links([zip_entry], setup)
+    assert links == {
+        "log_monitor_win64.zip": "log_monitor_1.0.7.5_win64.zip",
+        "setup.exe": "log_monitor-1.0.7.5-setup.exe",
+    }
+    command = publisher.latest_links_command("/data/root", links)
+    assert "/data/root/installers/latest" in command
+    assert "ln -sfn ../log_monitor-1.0.7.5-setup.exe" in command
+    assert "ln -sfn ../log_monitor_1.0.7.5_win64.zip" in command
+    # 本次未上传的产物必须清掉旧软链，避免 latest 指向上一版本的安装包
+    missing = publisher.latest_links_command("/data/root", publisher.latest_installer_links([], None))
+    assert "rm -f /data/root/installers/latest/setup.exe" in missing
+    assert "rm -f /data/root/installers/latest/log_monitor_win64.zip" in missing

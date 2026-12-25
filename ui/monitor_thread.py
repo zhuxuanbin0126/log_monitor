@@ -5,7 +5,10 @@ from service.tool_service import ToolService
 from config import QUERY_MAX_WORKERS
 from service.logging_service import get_logger
 from data_models import MonitorConfig
+from .format_utils import format_duration
 import copy
+import threading
+import time
 
 logger = get_logger(__name__)
 
@@ -17,6 +20,7 @@ class MonitorThread(QThread):
     status_signal = Signal(str)
     error_signal = Signal(str, str, str)
     monitor_result_signal = Signal(dict)
+    progress_signal = Signal(int, int, int)  # (轮次, 本轮已处理台数, 本轮总台数)
 
     def __init__(self, config: MonitorConfig):
         """使用 MonitorConfig 数据类简化参数"""
@@ -36,6 +40,7 @@ class MonitorThread(QThread):
         self.start_count_failed_devices = config.start_count_failed_devices
         self.running = False
         self.monitor_service = None
+        self._round_no = 0
 
     def run(self):
         try:
@@ -76,19 +81,38 @@ class MonitorThread(QThread):
         devices = list(self.selected_devices)
         if not devices:
             return
+        self._round_no += 1
+        round_no = self._round_no
+        round_started = time.monotonic()
+        self.update_signal.emit(f"开始第 {round_no} 轮监控：{len(devices)} 台设备")
+        processed = [0]
+        counter_lock = threading.Lock()
+
+        def _run_device(device_info):
+            try:
+                self._process_one_device(device_info)
+            finally:
+                with counter_lock:
+                    processed[0] += 1
+                    done = processed[0]
+                self.progress_signal.emit(round_no, done, len(devices))
+
         workers = min(len(devices), QUERY_MAX_WORKERS)
         if workers <= 1:
             for device_info in devices:
                 if not self.running:
                     break
-                self._process_one_device(device_info)
-            return
-
-        logger.info("[监控] 本轮滑动窗口处理 %s 台设备（并发上限 %s）",
-                    len(devices), workers)
-        run_windowed(devices, self._process_one_device,
-                     max_workers=workers,
-                     should_stop=lambda: not self.running)
+                _run_device(device_info)
+        else:
+            logger.info("[监控] 本轮滑动窗口处理 %s 台设备（并发上限 %s）",
+                        len(devices), workers)
+            run_windowed(devices, _run_device,
+                         max_workers=workers,
+                         should_stop=lambda: not self.running)
+        state = "已中断" if (not self.running or processed[0] < len(devices)) else "完成"
+        self.update_signal.emit(
+            f"第 {round_no} 轮监控{state}：已处理 {processed[0]}/{len(devices)} 台，"
+            f"本轮耗时 {format_duration(time.monotonic() - round_started)}")
 
     def _process_one_device(self, device_info):
         """处理单个设备的监控检查"""
@@ -96,6 +120,7 @@ class MonitorThread(QThread):
         device_id, ip = self._parse_device_info(device_info)
         if not device_id or not ip:
             return
+        started = time.monotonic()
 
         try:
             password = ToolService.get_password(device_id)
@@ -123,12 +148,16 @@ class MonitorThread(QThread):
             if self.capture_screenshot and not errors and device_id not in self.screenshot_failed_devices:
                 self._do_screenshot(device_id, ip, password)
 
+            elapsed = time.monotonic() - started
             if errors:
-                self._report_errors(device_id, ip, errors)
+                self._report_errors(device_id, ip, errors, elapsed)
             else:
-                self._report_status(device_id, ip, is_first_time)
+                self._report_status(device_id, ip, is_first_time, elapsed)
         except Exception as e:
-            self.error_signal.emit(f"处理设备 {device_id} ({ip}) 时出错: {str(e)}", device_id, ip)
+            elapsed = time.monotonic() - started
+            self.error_signal.emit(
+                f"处理设备 {device_id} ({ip}) 时出错（耗时 {format_duration(elapsed)}）: {str(e)}",
+                device_id, ip)
 
     def _parse_device_info(self, device_info):
         """解析设备信息为 (device_id, ip)"""
@@ -147,34 +176,41 @@ class MonitorThread(QThread):
 
     def _do_screenshot(self, device_id, ip, password):
         """执行截图操作"""
+        started = time.monotonic()
         try:
             system_type = "Android"
             screenshot_result = self.monitor_service.capture_screenshot(
                 device_id, ip, password, system_type, self.screenshot_path
             )
+            elapsed = format_duration(time.monotonic() - started)
             if screenshot_result.success:
                 self.update_signal.emit(
-                    f"设备 {device_id} ({ip}) 截图成功，保存路径: {screenshot_result.data}"
+                    f"设备 {device_id} ({ip}) 截图成功（耗时 {elapsed}），保存路径: {screenshot_result.data}"
                 )
             else:
                 self.update_signal.emit(
-                    f"设备 {device_id} ({ip}) 截图失败: {screenshot_result.error}"
+                    f"设备 {device_id} ({ip}) 截图失败（耗时 {elapsed}）: {screenshot_result.error}"
                 )
         except Exception as e:
-            self.error_signal.emit(f"设备 {device_id} ({ip}) 截图时出错: {str(e)}", device_id, ip)
+            elapsed = format_duration(time.monotonic() - started)
+            self.error_signal.emit(
+                f"设备 {device_id} ({ip}) 截图时出错（耗时 {elapsed}）: {str(e)}", device_id, ip)
 
-    def _report_errors(self, device_id, ip, errors):
+    def _report_errors(self, device_id, ip, errors, elapsed=None):
         """报告设备错误"""
         error_msg = f"设备 {device_id} ({ip}) 发现错误:\n"
         for error in errors:
             error_msg += f"- 类型: {error['type']}\n  过程: {error['process']}\n  差异: {error['difference']}\n"
+        if elapsed is not None:
+            error_msg += f"（耗时 {format_duration(elapsed)}）"
         self.error_signal.emit(error_msg, device_id, ip)
 
-    def _report_status(self, device_id, ip, is_first_time):
+    def _report_status(self, device_id, ip, is_first_time, elapsed=None):
         """报告设备状态"""
+        suffix = f"（耗时 {format_duration(elapsed)}）" if elapsed is not None else ""
         if is_first_time:
             device_data = self.monitor_service.device_data.get(device_id, {})
-            msg = f"设备 {device_id} ({ip}) 第一次获取数据:\n"
+            msg = f"设备 {device_id} ({ip}) 第一次获取数据{suffix}:\n"
             if 'initial_boot_time' in device_data:
                 msg += f"- 初始启动时间: {device_data['initial_boot_time']}\n"
             if 'last_uptime' in device_data:
@@ -187,7 +223,7 @@ class MonitorThread(QThread):
                 msg += f"- 播放器启动次数: {device_data['initial_start_count']}\n"
             self.update_signal.emit(msg)
         else:
-            self.update_signal.emit(f"设备 {device_id} ({ip}) 状态正常")
+            self.update_signal.emit(f"设备 {device_id} ({ip}) 状态正常{suffix}")
 
     def _sleep_with_countdown(self, delay_time):
         """带倒计时的睡眠"""
