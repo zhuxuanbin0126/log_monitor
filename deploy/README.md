@@ -30,7 +30,7 @@
   curl.exe -sS -D- -o NUL http://192.168.1.23:8082/feed/manifest.json          # 200 + Accept-Ranges: bytes (Server: nginx)
   curl.exe -sS -D- -o NUL -H "Range: bytes=0-99" http://192.168.1.23:8082/feed/manifest.json   # 206 + Content-Range
   ```
-- 下载直链（当前版本 `1.0.7.2`）：
+- 下载直链（feed 当前发布物 `1.0.7.2`；`1.0.7.4` 本轮仅源码/文档发版，未重新打包 exe）：
   - 安装版（推荐）：`http://192.168.1.23:8082/installers/log_monitor-1.0.7.2-setup.exe`
   - 绿色版 ZIP：`http://192.168.1.23:8082/installers/log_monitor_1.0.7.2_win64.zip`
   - 增量包：`http://192.168.1.23:8082/patches/1.0.7.1__1.0.7.2.zip`
@@ -71,6 +71,7 @@
   顶层 zip 去 `installers/`；调服务端 `bin/publish_release.sh <ver> <incoming> --base <state/current> --patch`；
   再调 `verify_feed.sh` 并用 HTTP 核对 manifest 的 version 与文件集。
 - 首次发布/同版重发：`--base none` 或 `--base <更早版本>`（自动 base == 本次版本会直接报错）。
+- `1.0.7.4` 为布局调整与 Q910 归类发版：仅同步源码/文档与 tag，未重新打包 exe、未执行 `publish_to_server.py`，feed 仍停留在 `1.0.7.2`。
 - 回滚（只改 feed 指针，不删 releases；回滚后请再跑 verify）：
   ```powershell
   ssh xuanbin@192.168.1.23 "bash /data/dept/testwork/log_monitor/bin/rollback.sh 1.0.7.0"
@@ -93,7 +94,7 @@
   公钥在服务器 `xuanbin` 的 `~/.ssh/authorized_keys`（注释 `log-monitor-release`）；
   本机 `~/.ssh/config` 的 `Host 192.168.1.23` 段指定 User xuanbin 与该 IdentityFile。
 - 注意：push 只带已提交历史；当前 deploy/ 下的脚本与测试需按正常流程 commit 后才会进入 server 源码存档。
-  源码存档已推送 `main`（当前 1.0.7.2 提交）与全部本地 tag。
+  源码存档已推送 `main`（当前 1.0.7.4 提交，tag `v1.0.7.4`）与全部本地 tag。
 
 ## 6. 首次部署 / 恢复
 
@@ -114,11 +115,11 @@ bash /data/dept/testwork/log_monitor/bin/bootstrap_server.sh   # 建目录/初�
 - 本地配置 `.update_state/update-settings.json`（属禁覆盖层），环境变量前缀 `LOG_MONITOR_UPDATE_*`。
 - 安装版 `installer/build_installer.py` + `installer/log_monitor.iss`（Inno Setup 6）：
   ```powershell
-  .venv\Scripts\python.exe installer\build_installer.py   # 产物 temp_work\_installer_out\log_monitor-1.0.7.2-setup.exe
+  .venv\Scripts\python.exe installer\build_installer.py   # 产物 temp_work\_installer_out\log_monitor-1.0.7.4-setup.exe
   ```
   用户级安装到 `%LOCALAPPDATA%\Programs\log_monitor`（保证程序目录可写以支撑增量更新），含开始菜单/桌面快捷方式与卸载项；
   卸载仅按可执行文件路径归属停止本安装目录进程，并询问是否删除 `output/` 等运行数据（`/DELETEDATA=1` 强制删、`/KEEPDATA=1` 强制保留）。
-- 发布时带安装版：`python deploy/publish_to_server.py --setup-exe temp_work\_installer_out\log_monitor-1.0.7.2-setup.exe`。
+- 发布时带安装版：`python deploy/publish_to_server.py --setup-exe temp_work\_installer_out\log_monitor-1.0.7.4-setup.exe`。
 
 ## 8. 已验证 / 未覆盖
 

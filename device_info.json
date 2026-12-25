@@ -48,6 +48,30 @@
         }
     },
     {
+        "型号": "Q910",
+        "板载Wi-Fi 2.4G": "支持",
+        "板载Wi-Fi 5G": "不支持",
+        "主控型号": "nan",
+        "系统版本": "Linux",
+        "保存OTG属性": "nan",
+        "板载Wi-Fi 2.4G_1": "支持",
+        "板载Wi-Fi 5G_1": "不支持",
+        "开关机初始化": {
+            "files": [
+                {"local": "boot_counter.sh", "remote": "/root/boot_counter.sh", "desc": "开关机计数脚本"},
+                {"local": "run.sh", "remote": "/root/Box/run.sh", "desc": "运行脚本"}
+            ],
+            "flag_path": "/root/Box/project",
+            "extra_commands": ["chmod +x /root/boot_counter.sh", "chmod +x /root/Box/run.sh"]
+        },
+        "发送节目": {
+            "program_name": "{model}_project.tar.gz",
+            "remote_dir": "/root/Box/project",
+            "restart_cmd": "/root/Box/run.sh",
+            "pre_commands": ["rm /root/Box/project/*.*"]
+        }
+    },
+    {
         "型号": "A7",
         "板载Wi-Fi 2.4G": "支持",
         "板载Wi-Fi 5G": "支持",

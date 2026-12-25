@@ -126,18 +126,27 @@ def test_layout_fits_common_width_without_clipping(qapp):
 
     panel = ControlPanel()
     assert panel.sizeHint().width() <= 960
-    panel.resize(960, 400)
-    panel.show()
-    qapp.processEvents()
-    try:
-        for button in panel.findChildren(QPushButton):
-            if not button.isVisible():
-                continue
-            pos = button.mapTo(panel, QPoint(0, 0))
-            assert pos.x() >= 0
-            assert pos.x() + button.width() <= panel.width(), button.text()
-    finally:
-        panel.close()
+    for width in (960, 1280):
+        panel.resize(width, 400)
+        panel.show()
+        qapp.processEvents()
+        try:
+            for button in panel.findChildren(QPushButton):
+                if not button.isVisible():
+                    continue
+                pos = button.mapTo(panel, QPoint(0, 0))
+                assert pos.x() >= 0
+                assert pos.x() + button.width() <= panel.width(), button.text()
+            # 顶部工具条（含任务按钮）在 1280 下同处一行、不裁切
+            row_y = panel.refresh_button.mapTo(panel, QPoint(0, 0)).y()
+            for widget in (panel.comm_button, panel.refresh_status_label,
+                           panel.stop_task_button, panel.resume_task_button,
+                           panel.clear_history_button):
+                pos = widget.mapTo(panel, QPoint(0, 0))
+                assert abs(pos.y() - row_y) <= 6, widget
+                assert pos.x() + widget.width() <= panel.width(), widget
+        finally:
+            panel.close()
 
 
 def test_mainwindow_device_capability_mapping(qapp):
@@ -204,14 +213,14 @@ def test_mainwindow_device_capability_mapping(qapp):
         regular = _states([{"id": f"{model}-00-0001", "ip": "192.168.81.110"}])
         assert regular[CAP_START_COUNT][0] is True, model
 
-    # Q910 仅支持 SSH（无 9527 能力）→ 启动次数沿用现有策略禁用并说明原因
+    # Q910 为 C36 定制版 Linux 常规系列：与其它 Linux 机型能力一致
     q910 = _states([{"id": "Q910-00-0001", "ip": "192.168.81.111"}])
-    assert q910[CAP_START_COUNT][0] is False
-    assert "Q910" in q910[CAP_START_COUNT][1]
+    assert q910[CAP_START_COUNT][0] is True
     assert q910[CAP_SEND_PROGRAM][0] is False
-    assert "无文件配置" in q910[CAP_SEND_PROGRAM][1]
-    assert q910[CAP_EXPORT_PROGRAM][0] is False
-    assert q910[CAP_COUNT_INIT][0] is False
+    assert "Android" in q910[CAP_SEND_PROGRAM][1]
+    assert "协议发送节目" in q910[CAP_SEND_PROGRAM][1]
+    assert q910[CAP_EXPORT_PROGRAM][0] is True
+    assert q910[CAP_COUNT_INIT][0] is True
 
     # 未知机型无法判断能力 → 禁用并说明原因
     unknown = _states([{"id": "XYZ-00-0001", "ip": "192.168.81.112"}])
@@ -247,10 +256,10 @@ def test_protocol_target_problem_guides_split_and_rejects_unsupported():
     assert "MagicPlayer" in mixed and "SDK1" in mixed
     assert "A3L-00-A0121" in mixed and "C08L-00-A0920" in mixed
 
-    # Q910 不支持 9527 消息协议
+    # Q910 按 Linux 常规系列同等对待：可走 Linux SDK1 协议发送节目
     q910 = MainWindow._protocol_target_problem(
         [{"id": "Q910-00-0001", "ip": "192.168.81.111"}])
-    assert "Q910" in q910 and "不支持" in q910
+    assert q910 == ""
 
     # 未知型号不支持
     unknown = MainWindow._protocol_target_problem(

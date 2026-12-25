@@ -624,10 +624,6 @@ def send_linux_program(device_id: str, ip: str, package_path: str,
             raise ProtocolProgramError(
                 "检查协议通道",
                 f"设备 {device_id} 不是 Linux（常规系列）设备，不能走 SDK1 协议发送")
-        if dev_type == "Q910":
-            raise ProtocolProgramError(
-                "检查协议通道",
-                f"设备 {device_id} 为 Q910（仅支持 SSH，未声明 9527 消息协议能力）")
         if not probe_protocol(ip):
             if allow_ssh_fallback and password:
                 emit("Linux 协议通道（TCP 9527）不可用，回落 SSH/SFTP 导入兜底 ...")

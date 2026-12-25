@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from service.adb_service import ADBService
 from service.device_utils import (
-    ADB_CMD, run_command, get_tool_path, is_android_device,
+    ADB_CMD, LINUX_DEV_TYPES, run_command, get_tool_path, is_android_device,
 )
 from service.logging_service import get_logger
 from service.protocol.set_query import (
@@ -48,7 +48,7 @@ class ADBDeviceManager:
         if is_android_device(device_id):
             return "android"
         dev_type = device_id.split('-')[0] if '-' in device_id else device_id
-        if dev_type in ['C08L', 'C16L', 'D16', 'D36', 'Q910']:
+        if dev_type in LINUX_DEV_TYPES:
             return "linux"
         return "unknown"
 

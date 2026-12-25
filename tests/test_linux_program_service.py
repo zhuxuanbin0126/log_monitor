@@ -336,9 +336,10 @@ def test_send_linux_program_dispatch_and_errors(tmp_path, monkeypatch):
     assert len(_FakeProgramSession.instances[0].sent) == 2
     assert verified and verified[0][0] == "192.168.81.110"
 
-    # Q910 未声明 9527 协议能力 → 拒绝并说明原因
+    # Q910 为 C36 定制版 Linux 常规系列 → 同样走 Linux SDK1 协议发送
     q910 = send_linux_program("Q910-00-0001", "192.168.81.111", str(boo))
-    assert q910.success is False and "Q910" in q910.error
+    assert q910.success is True
+    assert "Linux SDK1" in q910.data
 
     # 协议探测失败 → 检查协议通道阶段失败
     monkeypatch.setattr(service_mod, "probe_protocol", lambda _ip: False)

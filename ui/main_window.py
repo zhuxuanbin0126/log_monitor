@@ -125,8 +125,7 @@ def check_ssh_toggle_eligibility(device_infos, settings=None):
     """选中设备能否批量开关 SSH（按设备类型分别判断；支持 Android+Linux 混合）。
 
     - Android：10001 MagicPlayer ``Set Development{sshEnable,sshTimer}``；
-    - Linux 常规系列：9527 SDK1.0 ``SetSshEnable``；
-    - Q910：仅支持 SSH、未声明 9527 能力 → 禁用并提示人工操作；
+    - Linux 常规系列（含 Q910）：9527 SDK1.0 ``SetSshEnable``；
     - 对应协议通道在「通信管理」中关闭 / IP 未就绪 / 未知型号 → 禁用并给出原因。
     """
     devices = list(device_infos or [])
@@ -143,11 +142,6 @@ def check_ssh_toggle_eligibility(device_infos, settings=None):
     missing_ip = []
     for info in devices:
         device_id = str(info.get('id', '') or '')
-        dev_type = device_id.split('-')[0] if '-' in device_id else device_id
-        if dev_type == "Q910":
-            unsupported.append(
-                f"{device_id}（Q910 仅支持 SSH，未声明 9527 消息协议能力，请人工操作）")
-            continue
         if is_android_device(device_id):
             if not is_channel_enabled(device_id, comm):
                 unsupported.append(
@@ -314,6 +308,7 @@ class MainWindow(BaseWindow):
         # 设备刷新控制器信号连接
         self.refresh_controller.progress.connect(self.control_panel.update_refresh_status)
         self.refresh_controller.devices_ready.connect(self.on_devices_ready)
+        self.refresh_controller.discovery_completed.connect(self.on_discovery_completed)
         self.refresh_controller.device_found.connect(self.on_device_found)
         self.refresh_controller.device_row_updated.connect(self.on_device_row_updated)
         self.refresh_controller.failed.connect(self.on_refresh_failed)
@@ -1254,16 +1249,11 @@ class MainWindow(BaseWindow):
             from service.ssh_service import is_linux_device
             unsupported_start = []
             for device_id in ids:
-                dev_type = self._device_model(device_id)
                 if is_android_device(device_id):
                     continue
-                if is_linux_device(device_id) and dev_type != "Q910":
+                if is_linux_device(device_id):
                     continue
-                if dev_type == "Q910":
-                    unsupported_start.append(
-                        f"{device_id}（Q910 仅支持 SSH，未声明 9527 消息协议能力，无法自动开启 SSH，请人工操作）")
-                else:
-                    unsupported_start.append(f"{device_id}（未知设备类型）")
+                unsupported_start.append(f"{device_id}（未知设备类型）")
             if unsupported_start:
                 self.control_panel.set_capability_enabled(
                     CAP_START_COUNT, False,
@@ -1432,21 +1422,18 @@ class MainWindow(BaseWindow):
         android, linux, unsupported = [], [], []
         for info in selected:
             device_id = str(info.get('id', ''))
-            dev_type = device_id.split('-')[0] if '-' in device_id else device_id
             if is_android_device(device_id):
                 if not is_channel_enabled(device_id, comm):
                     unsupported.append(
                         f"{device_id}（通信管理中已关闭 10001（Android 设备）监听）")
                     continue
                 android.append(device_id)
-            elif is_linux_device(device_id) and dev_type != "Q910":
+            elif is_linux_device(device_id):
                 if not is_channel_enabled(device_id, comm):
                     unsupported.append(
                         f"{device_id}（通信管理中已关闭 9527（Linux 设备）监听）")
                     continue
                 linux.append(device_id)
-            elif dev_type == "Q910":
-                unsupported.append(f"{device_id}（Q910 仅支持 SSH，不支持 9527 协议）")
             else:
                 unsupported.append(device_id)
         if unsupported:
@@ -2097,6 +2084,15 @@ class MainWindow(BaseWindow):
         if not self._any_task_running():
             self._set_task_status("任务：空闲")
 
+    def on_discovery_completed(self, stats):
+        """找卡阶段完成：单独输出一条带时间戳的发现阶段统计日志。"""
+        stats = stats if isinstance(stats, dict) else {}
+        self.log(
+            f"设备发现完成：发现 {stats.get('found', 0)} 台，"
+            f"入队 {stats.get('queued', 0)} 台，"
+            f"过滤 {stats.get('filtered', 0)} 台",
+            stamp=True)
+
     def on_device_found(self, device_id, ip):
         """找卡「发现即上报」：**立即**插入占位行（先显示设备ID/IP），详情随后补全。
 
@@ -2163,16 +2159,17 @@ class MainWindow(BaseWindow):
         self.control_panel.update_refresh_status(f"当前设备数: {len(devices)}")
         stats = self.refresh_controller.last_stats()
         found = stats.get('found', self._discovered_count)
-        queued = stats.get('queued', len(devices))
-        self.log(f"设备列表已刷新，共 {len(devices)} 台设备"
-                 f"（发现 {found} 台，入队 {queued} 台，入表 {len(devices)} 台）")
+        elapsed = stats.get('elapsed')
+        elapsed_text = self._format_duration(elapsed) if elapsed is not None else "未知"
+        self.log(f"设备列表信息加载完成：入表 {len(devices)} 台，总耗时 {elapsed_text}",
+                 stamp=True)
         if self._filtered_devices:
             detail = "、".join(f"{dev}({reason})"
                                for dev, reason in self._filtered_devices[:10])
             if len(self._filtered_devices) > 10:
                 detail += f" 等共 {len(self._filtered_devices)} 台"
             message = f"发现 {found} 台，其中 {len(self._filtered_devices)} 台被过滤：{detail}"
-            self.log(message, is_warning=True)
+            self.log(message, is_warning=True, stamp=True)
             logger.info("找卡统计：%s", message)
         # 以最新设备集合为基线，避免后台心跳把全部设备误报为「上线」
         self.background_discovery.seed([(d['id'], d['ip']) for d in devices])

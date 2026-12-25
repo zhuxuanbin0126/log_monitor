@@ -292,7 +292,7 @@ def test_build_device_info_linux_prefers_protocol(monkeypatch):
 
 
 def test_build_device_info_linux_falls_back_to_ssh(monkeypatch):
-    """协议不可用（如 Q910/旧固件）才回落 SSH；取不到时带回阶段提示。"""
+    """协议不可用（如旧固件/通道未启用）才回落 SSH；取不到时带回阶段提示。"""
     monkeypatch.setattr(ts, 'query_linux_device_basics', lambda _ip, **_kw: None)
     monkeypatch.setattr(ts, 'query_linux_version', lambda _ip, _pw: '7.11.34.0')
     monkeypatch.setattr(ts.ssh_service, 'read_linux_mac',

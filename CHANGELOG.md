@@ -2,23 +2,37 @@
 
 本项目采用四段版本号：`主.次.修订.构建`，与 `config.VERSION`、`version_info.txt`、Git tag 保持一致。
 
+## v1.0.7.4 (2026-12-25)
+
+### 变更
+
+- **Q910 归入 Linux 常规系列**：Q910 为 C36 定制版，与其它 Linux 常规系列（C08L/C16L/D16/D36）同等支持 TCP 9527 SDK 1.0 协议能力（设备信息/时间/SSH 开关/协议发送节目/SSH 状态回读/播放器启动次数），不再按「仅 SSH」单独禁用并提示人工操作。
+- **刷新日志拆两条带时间戳**：找卡阶段完成输出「设备发现完成：发现 X 台，入队 Y 台，过滤 Z 台」，设备信息加载完成输出「设备列表信息加载完成：入表 N 台，总耗时 …」，两条均带时间戳并保留过滤明细告警。
+- **任务按钮移至顶部工具条**：`中断任务`、`继续执行上一个任务`、`清理历史数据` 移到顶部第一行，顺序为 `设备类型 → 刷新设备列表 → 通信管理 → 当前设备数 → 任务按钮…`，末尾留 stretch；删除清空后的「任务控制」分组，控制面板高度降低，设备列表区域更高；按钮使能与状态联动保持不变。
+- **控制面板分组与样式统一**：保留「查询 / 节目 / 设置 / 运维服务」四组两列布局（左：查询、节目；右：设置、运维服务）；ADB/SSH 时长输入框与开关按钮等宽、标签对齐；危险操作统一红色边框样式。
+- **查询勾选合并到第一排**：监控控制的「查询间隔」后同一行排布监控设备时间/启动时间/播放器启动次数/获取运行画面与截图存储位置，去掉空行。
+
+### 修复
+
+- 顶部工具条在 1280 宽度下不裁切、不换行错位；设备数标签变长（增减提示）时不挤压任务按钮。
+
 ## v1.0.7.2 (2026-12-25)
 
 ### 新增
 
-- **Linux SDK 1.0 协议接入**（`service/protocol/linux_sdk1.py`）：TCP 9527 两级握手 + 内容通道 XML，新增 AES 受保护通道；Linux 常规系列（C08L/C16L/D16/D36）主版本、设备名、MAC 改由协议读取（`GetDeviceInfo`/`GetDeviceName`/`GetEth0Info`，不可用时回落 SSH）；Linux 设备时间/校时优先走协议（`GetTimeInfo`/`SetTimeInfo`，回读校验未生效时回落 SSH `date -s`）；新增 Linux 协议 SSH 状态查询与开关（`GetSshEnable`/`SetSshEnable`）。
+- **Linux SDK 1.0 协议接入**（`service/protocol/linux_sdk1.py`）：TCP 9527 两级握手 + 内容通道 XML，新增 AES 受保护通道；Linux 常规系列（C08L/C16L/D16/D36，Q910 为 C36 定制版同等支持）主版本、设备名、MAC 改由协议读取（`GetDeviceInfo`/`GetDeviceName`/`GetEth0Info`，不可用时回落 SSH）；Linux 设备时间/校时优先走协议（`GetTimeInfo`/`SetTimeInfo`，回读校验未生效时回落 SSH `date -s`）；新增 Linux 协议 SSH 状态查询与开关（`GetSshEnable`/`SetSshEnable`）。
 - **Linux 协议发送节目与 SSH 导入/导出**（`business/linux_program_service.py`、`service/protocol/linux_sdk1_program.py`）：解析 `.boo` / `project.tar.gz` 节目工程 → 校验 `__FileList__` 素材存在且 md5 一致 → 生成 `<md5>.<ext>` 素材与 `<md5>.boo` → 走 SDK 1.0 文件更新协议上传 → `GetAllProgram`/`GetScreenInfo`/`GetPlayStatus` 回读校验；协议不可用时按工厂流程走 SSH/SFTP 兜底导入；节目导出走 SSH/SFTP 拉回 `project.tar.gz`。
 - **Linux 节目包解析**（`business/program_package.py`）：支持 Android `PlayTask/`+`Resource/` 包与 Linux `.boo`+`<md5>.<ext>` 包解析（只用标准库，按阶段报错）；节目解析对话框展示结构化节目/素材清单。
 - **节目导出与截图预览**：新增「导出节目」按钮（后台 worker，按设备落盘 `<导出目录>/<设备ID>/project.tar.gz` 并解析）；新增「预览截图」（有存档直接显示，无存档协议抓一张，一次一台）。
-- **Android / Linux 统一 SSH 开关与 SSH 状态列**：开启/关闭 SSH 按设备类型自动分流（Android MagicPlayer `Set Development` TCP 10001，Linux SDK 1.0 `SetSshEnable` TCP 9527，Q910 禁用并提示）；设备列表新增「SSH」状态列，后台回读 `sshEnable`/`GetSshEnable`，通信管理关闭通道或协议不可达显示「未知」。
+- **Android / Linux 统一 SSH 开关与 SSH 状态列**：开启/关闭 SSH 按设备类型自动分流（Android MagicPlayer `Set Development` TCP 10001，Linux SDK 1.0 `SetSshEnable` TCP 9527，含 Q910 按 Linux 常规系列同等支持）；设备列表新增「SSH」状态列，后台回读 `sshEnable`/`GetSshEnable`，通信管理关闭通道或协议不可达显示「未知」。
 - **通信管理弹窗**（`ui/dialogs/comm_manager_dialog.py`、`service/comm_settings.py`）：可配置监听 9527（Linux）/10001（Android）开关、后台心跳周期（1~300 秒，默认 5 秒）与手动找卡偏好；保存落盘 `output/comm_settings.json` 并立即生效（对应通道关闭后任务入口给出禁用原因）。
-- **批量开关 ADB 与时长设置**：Android 批量开启/关闭 ADB 走协议 `Set Development`，选择资格校验要求全部为 Android；支持 ADB 时长（秒，0=长期，N>0 临时 N 秒）与 SSH 时长（Android/Linux 统一口径）；worker 逐台容错。
+- **批量开关 ADB 与时长设置**：Android 批量开启/关闭 ADB 走协议 `Set Development`，选择资格校验要求全部为 Android；支持 ADB 时长（秒，0 表示不自动关闭，N>0 临时 N 秒）与 SSH 时长（Android/Linux 统一口径）；worker 逐台容错。
 - **查询结果导出**：最近一次「查询全部信息」自动/手动导出 xlsx（默认 `output/excel`，可另选路径）。
-- **Linux 播放器启动次数**：经 SSH 执行设备端 `runBoxPlayer.sh --start_count` 读取（`service/ssh_service.py`），支持 Android 与 Linux 常规系列，Q910 明确提示不支持。
+- **Linux 播放器启动次数**：经 SSH 执行设备端 `runBoxPlayer.sh --start_count` 读取（`service/ssh_service.py`），支持 Android 与 Linux 常规系列（含 Q910）。
 
 ### 改进 / 修复
 
-- **布局重构与空白修复**：控制面板按「查询 / 节目 / 设备维护 / 运维服务 / 任务控制」分组两列布局；监控控制两行排布、末行按钮跨列填充，窄窗口不裁切、组内不再留大片空白。
+- **布局重构与空白修复**：控制面板按「查询 / 节目 / 设置 / 运维服务 / 任务控制」分组两列布局；顶部「刷新列表—通信管理—设备数」左对齐顺序排布；监控控制查询间隔后单行排布勾选项，窄窗口不裁切、组内不再留大片空白。
 - **启动自动检查更新**：移除「帮助 → 检查更新...」手动菜单入口，改为程序启动后自动检查并后台下载（静默执行，失败仅记日志不打扰）。
 - **找卡过滤与收包改进**：支持型号合并 `device_info.json` 全部型号（新增 B8H、D36 等）；UDP 探测周期重发、静默窗口/最短扫描延长到 8 秒、加大接收缓冲并一次排空收包，适配设备应答延迟与节流（4~13 秒）；后台心跳默认 5 秒、单轮探测 4 秒、连续 8 轮未应答才判离线，减少表格抖动。
 - **校时默认禁用设备自动校时**：`Set Time` 默认 `sync=none`（不再下发 `auto`），以本机时钟为准且校时后不被设备端 NTP/GPS 覆盖。

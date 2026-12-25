@@ -102,7 +102,7 @@ class BackgroundDiscovery(QObject):
     def set_filter(self, accept) -> None:
         """设置设备过滤谓词 ``accept(device_id) -> bool``（与找卡/表格同口径）。
 
-        必须过滤：UDP 探测会应答**所有**MagicPlayer 设备（含 Q910 等不在支持型号内的），
+        必须过滤：UDP 探测会应答**所有**MagicPlayer 设备（含不在支持型号内的其它机型），
         若不过滤，这些设备会被当成「新上线」反复触发刷新。
         """
         self._accept = accept

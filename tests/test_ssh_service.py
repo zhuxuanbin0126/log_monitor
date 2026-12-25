@@ -421,7 +421,8 @@ def test_set_linux_ssh_wraps_protocol_result_and_guards_devices(monkeypatch):
 
     ok, msg = ssh.set_linux_ssh("192.168.81.142", True, 0,
                                 device_id="Q910-00-0001")
-    assert ok is False and "Q910" in msg and "无法远程开关 SSH" in msg
+    assert ok is True and "开启 SSH" in msg
+    assert calls[-1][:3] == ("192.168.81.142", True, 0)
 
 
 def test_ensure_ssh_available_android_enables_temp_ssh_and_reconnects(monkeypatch):
@@ -576,10 +577,10 @@ def test_read_linux_device_name_missing_or_unparseable_prompts_firmware_too_old(
 
 # ---------------------------------------------------------------- Linux 播放器启动次数
 
-def test_supports_linux_protocol_excludes_q910():
+def test_supports_linux_protocol_includes_q910():
     assert ssh.supports_linux_protocol("C08L-00-A0920") is True
     assert ssh.supports_linux_protocol("C16L-D00-A1100") is True
-    assert ssh.supports_linux_protocol("Q910-00-0001") is False
+    assert ssh.supports_linux_protocol("Q910-00-0001") is True
     assert ssh.supports_linux_protocol("A3L-00-A0121") is False
 
 

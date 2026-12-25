@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 
-"""Linux 机型（C08L / C16L / D16 / D36 / Q910）的版本取数（SSH 通道）。
+"""Linux 机型（C08L / C16L / D16 / D36 / Q910，Q910 为 C36 定制版）的版本取数（SSH 通道）。
 
 真机实测结论（C16L-D24-0F308 / C16L-D00-A1100）：
 

@@ -1,4 +1,4 @@
-"""SSH 状态回读 + SSH 开关（Android/Linux 分流、资格判断、Q910 禁用原因）。"""
+"""SSH 状态回读 + SSH 开关（Android/Linux 分流、资格判断、Q910 按 Linux 常规系列）。"""
 
 import service.protocol.get_query as get_query
 import service.ssh_status as ssh_status
@@ -56,10 +56,10 @@ def test_read_linux_ssh_status_and_channel_gate(monkeypatch):
     assert ssh_status.read_ssh_status("C08L-00-A0920", "10.0.0.2", settings=off) == "未知"
     assert calls == []
 
-    # Q910 无 9527 能力：直接未知，不探测
+    # Q910 按 Linux 常规系列同等对待：同样走 9527 GetSshEnable 回读
     assert ssh_status.read_ssh_status(
-        "Q910-00-0001", "10.0.0.3", settings=CommSettings()) == "未知"
-    assert calls == []
+        "Q910-00-0001", "10.0.0.3", settings=CommSettings()) == "开启"
+    assert calls == ["10.0.0.3"]
 
 
 def test_read_android_ssh_status_respects_10001_gate(monkeypatch):
@@ -78,14 +78,13 @@ def test_ssh_eligibility_android_direct_and_linux_and_mixed():
         ok, reason = check_ssh_toggle_eligibility(selected, CommSettings())
         assert ok is True, reason
         assert reason == ""
-
-
-def test_ssh_eligibility_rejects_q910_unknown_missing_ip_and_empty():
+    # Q910 按 Linux 常规系列同等支持远程开关 SSH
     ok, reason = check_ssh_toggle_eligibility(
-        [{"id": "Q910-00-0001", "ip": "10.0.0.9"}], CommSettings())
-    assert ok is False
-    assert "Q910" in reason and "人工操作" in reason
+        [{"id": "Q910-00-0001", "ip": "10.0.0.3"}], CommSettings())
+    assert ok is True and reason == ""
 
+
+def test_ssh_eligibility_rejects_unknown_missing_ip_and_empty():
     ok, reason = check_ssh_toggle_eligibility(
         [{"id": "XYZ-00-0001", "ip": "10.0.0.9"}], CommSettings())
     assert ok is False and "XYZ-00-0001" in reason

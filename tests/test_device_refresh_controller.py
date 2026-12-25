@@ -209,10 +209,35 @@ def test_last_stats_tracks_found_queued_table_and_filtered():
     stats = controller.last_stats()
     # pylint: enable=protected-access
 
-    assert stats == {
+    assert {k: stats[k] for k in ('found', 'queued', 'table', 'filtered', 'dev_type')} == {
         'found': 3, 'queued': 2, 'table': 2, 'filtered': 1, 'dev_type': "A-B-C-D-H"}
+    assert isinstance(stats['elapsed'], float) and stats['elapsed'] >= 0
     assert manager.calls == [
         "A3L-00-A7729 192.168.1.1", "D36-00-0001 192.168.1.2"]
+
+
+def test_discovery_completed_reports_found_queued_filtered_and_completion_has_elapsed():
+    """找卡阶段结束先发 discovery_completed；补全完成后的统计带总耗时。"""
+    controller = DeviceRefreshController()
+    discovered, ready = [], []
+    controller.discovery_completed.connect(discovered.append)
+    controller.devices_ready.connect(ready.append)
+    controller._dev_type = "A-B-C-D-H"             # pylint: disable=protected-access
+    controller._manager = _FakePendingManager(False)   # pylint: disable=protected-access
+
+    # pylint: disable=protected-access
+    controller._on_device_found("A3L-00-A7729", "192.168.1.1")
+    controller._on_device_found("Q910-00-0001", "192.168.1.2")
+    controller._on_device_found("XX-00-0001", "192.168.1.3")
+    controller._on_raw_list(["A3L-00-A7729 192.168.1.1", "Q910-00-0001 192.168.1.2"])
+    # pylint: enable=protected-access
+
+    assert discovered == [{
+        'found': 3, 'queued': 2, 'filtered': 1, 'dev_type': "A-B-C-D-H"}]
+    assert len(ready) == 1
+    stats = controller.last_stats()
+    assert stats['table'] == 0
+    assert isinstance(stats['elapsed'], float) and stats['elapsed'] >= 0
 
 
 def test_background_discovery_filters_devices(monkeypatch):
@@ -226,7 +251,7 @@ def test_background_discovery_filters_devices(monkeypatch):
 
     discovery._on_probed([  # pylint: disable=protected-access
         ("H16-26-A0419", "192.168.81.94"),
-        ("Q910-D26-002B8", "192.168.1.230"),      # 不支持型号 → 必须被过滤掉
+        ("Q910-D26-002B8", "192.168.1.230"),      # 不在当前 H16 筛选范围 → 必须被过滤掉
     ])
 
     assert seen == [([("H16-26-A0419", "192.168.81.94")], [])]

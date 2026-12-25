@@ -41,6 +41,17 @@ def test_b8h_attributes_follow_b8l():
     assert get_system_version('B8H') == '安卓 11'
 
 
+def test_q910_config_matches_linux_regular_series():
+    """Q910 为 C36 定制版：补齐 Linux 常规系列配置（初始化/发送节目/系统版本）。"""
+    q910 = get_device_config('Q910')
+    d36 = get_device_config('D36')
+    assert q910 is not None
+    assert q910['型号'] == 'Q910'
+    assert get_system_version('Q910') == 'Linux'
+    assert {key: value for key, value in q910.items() if key not in ('型号', '主控型号')} == {
+        key: value for key, value in d36.items() if key not in ('型号', '主控型号')}
+
+
 def test_init_grouped_configs_cover_all_devices():
     devices = ['D16', 'C08L', 'A3L']
     groups = get_init_grouped_configs(devices)

@@ -9,6 +9,8 @@
 才算整体完成，避免扫描途中的瞬时空闲被误判为收尾。
 """
 
+import time
+
 from PySide6.QtCore import QObject, Signal
 
 from config import USE_UDP_DISCOVERY
@@ -32,6 +34,8 @@ class DeviceRefreshController(QObject):
     devices_ready = Signal(list)
     device_found = Signal(str, str)
     """找卡过程中「发现即上报」``(device_id, ip)``（仅新 UDP 通道提供）。"""
+    discovery_completed = Signal(dict)
+    """找卡阶段结束（发现/入队/过滤统计）；信息补全仍可继续。"""
     device_row_updated = Signal(dict)
     """单台设备详情补全完成即上报（用于**增量**更新表格行，不必等全部设备）。"""
     failed = Signal(str)
@@ -50,6 +54,7 @@ class DeviceRefreshController(QObject):
         self._found_count = 0
         self._rejected_count = 0
         self._last_stats = {}
+        self._started_at = 0.0
         self._logger = get_logger(__name__)
 
     # ---------------------------------------------------------------- 全量刷新
@@ -72,6 +77,7 @@ class DeviceRefreshController(QObject):
         self._found_count = 0
         self._rejected_count = 0
         self._last_stats = {}
+        self._started_at = time.monotonic()
 
         # 信息补全线程池**先建好**：这样扫描过程中「发现一台就能立刻提交一台」
         self._start_manager()
@@ -113,6 +119,7 @@ class DeviceRefreshController(QObject):
         self._submit_done = True          # 无扫描阶段，只有补全
         self._incremental = True
         self._last_stats = {}
+        self._started_at = time.monotonic()
         self._start_manager()
         self.progress.emit(f"增量补全 {len(pairs)} 台新设备的信息...")
         for device_id, ip in pairs:
@@ -213,6 +220,17 @@ class DeviceRefreshController(QObject):
         for line in raw_lines:
             self._submit_line(line)
         self._submit_done = True
+        discovery_stats = {
+            'found': self._found_count,
+            'queued': len(self._submitted),
+            'filtered': self._rejected_count,
+            'dev_type': self._dev_type,
+        }
+        self._logger.info(
+            "设备发现完成：发现=%s 入队=%s 过滤=%s（设备类型=%s）",
+            discovery_stats['found'], discovery_stats['queued'],
+            discovery_stats['filtered'], self._dev_type)
+        self.discovery_completed.emit(discovery_stats)
         # 设备在扫描途中就已完成补全（或本轮一台都没发现）时，不会再有一次
         # 「忙 → 闲」跳变，这里立即收尾，避免一直等不到 devices_ready。
         if not self._incremental and (self._manager is None or not self._manager.has_pending()):
@@ -239,17 +257,20 @@ class DeviceRefreshController(QObject):
             return
         self._stop_manager()
         devices = list(self._devices)
+        elapsed = (max(0.0, time.monotonic() - self._started_at)
+                   if self._started_at else 0.0)
         self._last_stats = {
             'found': self._found_count,
             'queued': len(self._submitted),
             'table': len(devices),
             'filtered': self._rejected_count,
             'dev_type': self._dev_type,
+            'elapsed': round(elapsed, 3),
         }
         self._logger.info(
-            "找卡统计：发现=%s 入队=%s 入表=%s 过滤=%s（设备类型=%s）",
-            self._last_stats['found'], self._last_stats['queued'],
-            self._last_stats['table'], self._last_stats['filtered'],
+            "设备信息加载完成：入表=%s 总耗时=%.1fs（发现=%s 入队=%s 过滤=%s 设备类型=%s）",
+            self._last_stats['table'], elapsed, self._last_stats['found'],
+            self._last_stats['queued'], self._last_stats['filtered'],
             self._dev_type)
         if self._incremental:
             self._incremental = False

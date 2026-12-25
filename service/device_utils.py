@@ -175,7 +175,8 @@ def fuse_storage_path(path):
 ANDROID_DEV_TYPES = ['A3L', 'A4L', 'A5L', 'A6L', 'A7', 'A8', 'B6L', 'B8L', 'B8H', 'C16H', 'H4K', 'H6', 'H8', 'H16', 'H20']
 # 定义Linux设备类型列表
 LINUX_DEV_TYPES = ['C08L', 'C16L', 'D16', 'D36', 'Q910']
-"""Linux 机型：不走 MagicPlayer 协议；SDK 1.0（9527）优先，SSH 兜底/脚本执行"""
+"""Linux 机型：不走 MagicPlayer 协议；SDK 1.0（9527）优先，SSH 兜底/脚本执行。
+Q910 为 C36 定制版，按 Linux 常规系列同等对待。"""
 
 START_COUNT_UNSUPPORTED = "功能不支持"
 """启动次数能力缺失的统一提示原文（旧固件不支持时展示）"""
@@ -209,7 +210,7 @@ def device_filter_reason(device_id, dev_type=None):
     """单一过滤判定：返回被过滤原因（可直接展示）；通过返回 ``None``。
 
     聚合类型（默认下拉 ``A-B-C-D-H``）按“全部支持型号”处理，不再按首字母
-    前缀二次过滤，避免 Q910 等型号被误伤。
+    前缀二次过滤，聚合项下所有支持型号（含 Q910）均可通过。
     """
     if not device_id:
         return "设备ID为空"

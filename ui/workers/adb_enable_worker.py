@@ -36,7 +36,7 @@ class AdbControlWorker(QThread):
         Args:
             devices: ``[(device_id, ip), ...]``（调用方需自行筛出 Android 设备）
             action: ``"enable"`` 开启 / ``"disable"`` 关闭
-            timer_ms: 开启时的 ``adbTimer`` 毫秒值（0=永久，>0=临时；关闭时忽略）
+            timer_ms: 开启时的 ``adbTimer`` 毫秒值（0=不自动关闭，>0=临时；关闭时忽略）
         """
         super().__init__(parent)
         if action not in ("enable", "disable"):

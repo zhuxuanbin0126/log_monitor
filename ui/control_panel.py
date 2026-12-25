@@ -141,27 +141,47 @@ class ControlPanel(QWidget):
             "心跳包周期设置；保存后立即生效并持久化")
         self.comm_button.clicked.connect(self.comm_manage_clicked.emit)
 
-        # 添加刷新状态显示标签
+        # 添加刷新状态显示标签（刷新后显示当前设备数）
         self.refresh_status_label = QLabel("就绪")
         self.refresh_status_label.setStyleSheet("color: green;")
         self.refresh_status_label.setMinimumWidth(160)
+
+        # 任务控制按钮：并入顶部工具条，控制面板更矮、设备列表区域更高
+        self.stop_task_button = QPushButton("中断任务")
+        self.stop_task_button.setEnabled(False)
+        self.stop_task_button.setToolTip("停止派发新设备，已在执行的当台会正常收尾（不强杀线程）")
+        self.stop_task_button.clicked.connect(self.stop_task_clicked.emit)
+
+        self.resume_task_button = QPushButton("继续执行上一个任务")
+        self.resume_task_button.setEnabled(False)
+        self.resume_task_button.setToolTip("对上次被中断/未完成的任务，从断点继续执行剩下的设备")
+        self.resume_task_button.clicked.connect(self.resume_task_clicked.emit)
+
+        # 清理历史数据（控制类操作：选择范围 → 预览 → 后台执行）
+        self.clear_history_button = self._danger_button(
+            "清理历史数据",
+            "清理本机历史数据：选择范围 → 预览路径与文件 → 后台删除（不可恢复）")
+        self.clear_history_button.clicked.connect(self.clear_history_clicked.emit)
         
         top_row_layout.addWidget(self.dev_type_label)
         top_row_layout.addWidget(self.dev_type_combo)
         top_row_layout.addWidget(self.refresh_button)
-        top_row_layout.addStretch()
         top_row_layout.addWidget(self.comm_button)
         top_row_layout.addWidget(self.refresh_status_label)
+        top_row_layout.addWidget(self.stop_task_button)
+        top_row_layout.addWidget(self.resume_task_button)
+        top_row_layout.addWidget(self.clear_history_button)
+        top_row_layout.addStretch()
         
         parent_layout.addLayout(top_row_layout)
         
     def create_monitor_control(self, parent_layout):
-        """创建监控控制区域（两行排布，避免窄窗口横向裁切）"""
+        """创建监控控制区域（查询间隔后紧接查询相关勾选，单行排布无空行）"""
         self.monitor_group = QGroupBox("监控控制")
         monitor_layout = QVBoxLayout(self.monitor_group)
         monitor_layout.setSpacing(4)
         controls_row = QHBoxLayout()
-        options_row = QHBoxLayout()
+        controls_row.setSpacing(6)
         
         self.start_monitor_button = QPushButton("开始监控")
         self.start_monitor_button.clicked.connect(self.on_start_monitor_clicked)
@@ -198,15 +218,13 @@ class ControlPanel(QWidget):
         controls_row.addWidget(self.stop_monitor_button)
         controls_row.addWidget(self.delay_label)
         controls_row.addWidget(self.delay_spin)
+        controls_row.addWidget(self.monitor_time_check)
+        controls_row.addWidget(self.monitor_boot_check)
+        controls_row.addWidget(self.monitor_start_count_check)
+        controls_row.addWidget(self.monitor_screenshot_check)
+        controls_row.addWidget(self.screenshot_path_button)
         controls_row.addStretch()
-        options_row.addWidget(self.monitor_time_check)
-        options_row.addWidget(self.monitor_boot_check)
-        options_row.addWidget(self.monitor_start_count_check)
-        options_row.addWidget(self.monitor_screenshot_check)
-        options_row.addWidget(self.screenshot_path_button)
-        options_row.addStretch()
         monitor_layout.addLayout(controls_row)
-        monitor_layout.addLayout(options_row)
         
         parent_layout.addWidget(self.monitor_group)
         
@@ -218,14 +236,13 @@ class ControlPanel(QWidget):
         left_column = QVBoxLayout()
         left_column.setSpacing(6)
         left_column.addWidget(self._build_query_group())
-        left_column.addWidget(self._build_maintenance_group())
+        left_column.addWidget(self._build_program_group())
         left_column.addStretch()
 
         right_column = QVBoxLayout()
         right_column.setSpacing(6)
-        right_column.addWidget(self._build_program_group())
+        right_column.addWidget(self._build_maintenance_group())
         right_column.addWidget(self._build_service_group())
-        right_column.addWidget(self._build_task_group())
         right_column.addStretch()
 
         columns_layout.addLayout(left_column, 1)
@@ -325,8 +342,8 @@ class ControlPanel(QWidget):
         return self.program_group
 
     def _build_maintenance_group(self):
-        """「设备维护」：截图/校时/日志/初始化/清理（危险操作在后并标红）。"""
-        self.maintenance_group = QGroupBox("设备维护")
+        """「设置」：截图/校时/日志/初始化（危险操作在后并标红）。"""
+        self.maintenance_group = QGroupBox("设置")
         grid = QGridLayout(self.maintenance_group)
         grid.setHorizontalSpacing(6)
         grid.setVerticalSpacing(4)
@@ -365,25 +382,17 @@ class ControlPanel(QWidget):
         self.query_clean_switch_button.clicked.connect(
             lambda: self.query_selected_clicked.emit("clean_switch"))
 
-        # 清理历史数据（控制类操作：选择范围 → 预览 → 后台执行）
-        self.clear_history_button = self._danger_button(
-            "清理历史数据",
-            "清理本机历史数据：选择范围 → 预览路径与文件 → 后台删除（不可恢复）")
-        self.clear_history_button.clicked.connect(self.clear_history_clicked.emit)
-
         grid.addWidget(self.query_screenshot_button, 0, 0)
         grid.addWidget(self.preview_screenshot_button, 0, 1)
         grid.addWidget(self.query_set_time_button, 0, 2)
         grid.addWidget(self.query_output_log_button, 1, 0)
         grid.addWidget(self.query_count_init_button, 1, 1)
         grid.addWidget(self.query_clean_switch_button, 1, 2)
-        # 末行只有一项：跨满三列，避免组内右侧留下大片空白
-        grid.addWidget(self.clear_history_button, 2, 0, 1, 3)
         self._stretch_columns(grid, 3)
         return self.maintenance_group
 
     def _build_service_group(self):
-        """「运维服务」：ADB（仅 Android）与 SSH（仅 Linux）开关（关闭属高风险）。"""
+        """「运维服务」：ADB（仅 Android）与 SSH（Android/Linux）开关（关闭属高风险）。"""
         self.service_group = QGroupBox("运维服务")
         grid = QGridLayout(self.service_group)
         grid.setHorizontalSpacing(6)
@@ -392,7 +401,7 @@ class ControlPanel(QWidget):
         # 协议下发 Set Development 开/关 ADB（仅 Android 设备；选择变化由主窗口刷新可用性）
         self._enable_adb_tooltip = (
             "通过协议 Set Development 开启选中 Android 设备的 ADB（usb,tcp）\n"
-            "时长按秒输入：0=长期开启，N>0 临时开启 N 秒后自动关闭\n"
+            "时长按秒输入（非负整数）\n"
             "提示：仅旧「发送节目」（adb 推包+解压+重启播放器）需要开启 ADB；"
             "「协议发送节目」不需要开启 ADB")
         self.enable_adb_button = QPushButton("开启ADB")
@@ -401,9 +410,7 @@ class ControlPanel(QWidget):
 
         self.adb_duration_label = QLabel("ADB时长(秒):")
         self.adb_duration_edit = QLineEdit("0")
-        self.adb_duration_edit.setFixedWidth(56)
-        self.adb_duration_edit.setToolTip(
-            "ADB 开启时长（秒，非负整数）：0=长期开启；N>0 临时开启 N 秒后自动关闭")
+        self.adb_duration_edit.setToolTip("ADB 开启时长（秒，非负整数）")
 
         self._disable_adb_tooltip = (
             "通过协议 Set Development 关闭选中 Android 设备的 ADB（adbTimer=1）\n"
@@ -412,64 +419,55 @@ class ControlPanel(QWidget):
         self.disable_adb_button.clicked.connect(self.disable_adb_clicked.emit)
 
         # SSH 开关：Android 走 MagicPlayer Set Development（TCP 10001），
-        # Linux 常规系列走 SDK 1.0 SetSshEnable（TCP 9527）；按设备类型分别判断
+        # Linux 常规系列（含 Q910）走 SDK 1.0 SetSshEnable（TCP 9527）；按设备类型分别判断
         self._enable_ssh_tooltip = (
             "开启选中设备的 SSH（按设备类型自动适配协议）：\n"
             "  Android → MagicPlayer Set Development（TCP 10001，加密优先、失败明文重试一次）\n"
-            "  Linux 常规系列 → SDK 1.0 SetSshEnable（TCP 9527，AES 受保护通道）\n"
-            "SSH时长按秒输入：0=永久开启，N>0 临时开启 N 秒后设备自动关闭\n"
-            "支持 Android 与 Linux 混合选择；Q910 不支持远程开关 SSH（需人工操作）")
+            "  Linux 常规系列（含 Q910） → SDK 1.0 SetSshEnable（TCP 9527，AES 受保护通道）\n"
+            "支持 Android 与 Linux 混合选择")
         self.enable_ssh_button = QPushButton("开启SSH")
         self.enable_ssh_button.setToolTip(self._enable_ssh_tooltip)
         self.enable_ssh_button.clicked.connect(self.enable_ssh_clicked.emit)
 
-        self.ssh_duration_label = QLabel("SSH时长(秒，0=永久):")
+        self.ssh_duration_label = QLabel("SSH时长(秒):")
         self.ssh_duration_edit = QLineEdit("0")
-        self.ssh_duration_edit.setFixedWidth(72)
-        self.ssh_duration_edit.setToolTip(
-            "SSH 开启时长（秒，非负整数）：0=永久开启；N>0 临时开启 N 秒后设备自动关闭\n"
-            "Android 与 Linux 输入口径一致；例：1209600 秒 = 14 天（官方客户端默认临时时长）")
+        self.ssh_duration_edit.setToolTip("SSH 开启时长（秒，非负整数）")
 
         self._disable_ssh_tooltip = (
             "关闭选中设备的 SSH（按设备类型自动适配协议）：\n"
             "  Android → MagicPlayer Set Development（TCP 10001，sshEnable=false）\n"
-            "  Linux 常规系列 → SDK 1.0 SetSshEnable（TCP 9527，sshEnable=false, sshTimer=0）\n"
-            "支持 Android 与 Linux 混合选择；Q910 不支持远程开关 SSH（需人工操作）\n"
+            "  Linux 常规系列（含 Q910） → SDK 1.0 SetSshEnable（TCP 9527，sshEnable=false, sshTimer=0）\n"
+            "支持 Android 与 Linux 混合选择\n"
             "关闭后将无法通过 SSH 访问设备")
         self.disable_ssh_button = self._danger_button("关闭SSH", self._disable_ssh_tooltip)
         self.disable_ssh_button.clicked.connect(self.disable_ssh_clicked.emit)
 
-        grid.addWidget(self.enable_adb_button, 0, 0)
-        grid.addWidget(self.adb_duration_label, 0, 1)
-        grid.addWidget(self.adb_duration_edit, 0, 2)
-        grid.addWidget(self.disable_adb_button, 0, 3)
-        grid.addWidget(self.enable_ssh_button, 1, 0)
-        grid.addWidget(self.ssh_duration_label, 1, 1)
-        grid.addWidget(self.ssh_duration_edit, 1, 2)
-        grid.addWidget(self.disable_ssh_button, 1, 3)
+        rows = (
+            (self.enable_adb_button, self.adb_duration_label,
+             self.adb_duration_edit, self.disable_adb_button),
+            (self.enable_ssh_button, self.ssh_duration_label,
+             self.ssh_duration_edit, self.disable_ssh_button),
+        )
+        for row, widgets in enumerate(rows):
+            for column, widget in enumerate(widgets):
+                grid.addWidget(widget, row, column)
+        for edit in (self.adb_duration_edit, self.ssh_duration_edit):
+            edit.setFixedWidth(72)
+        buttons = (
+            self.enable_adb_button, self.disable_adb_button,
+            self.enable_ssh_button, self.disable_ssh_button,
+        )
+        button_width = max(button.sizeHint().width() for button in buttons) + 8
+        for button in buttons:
+            button.setFixedWidth(button_width)
+        label_width = max(
+            self.adb_duration_label.sizeHint().width(),
+            self.ssh_duration_label.sizeHint().width())
+        for label in (self.adb_duration_label, self.ssh_duration_label):
+            label.setMinimumWidth(label_width)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(3, 1)
         return self.service_group
-
-    def _build_task_group(self):
-        """「任务控制」：中断/继续执行上一个任务（状态统一显示在左下角状态栏）。"""
-        self.task_group = QGroupBox("任务控制")
-        task_row_layout = QHBoxLayout(self.task_group)
-
-        self.stop_task_button = QPushButton("中断任务")
-        self.stop_task_button.setEnabled(False)
-        self.stop_task_button.setToolTip("停止派发新设备，已在执行的当台会正常收尾（不强杀线程）")
-        self.stop_task_button.clicked.connect(self.stop_task_clicked.emit)
-
-        self.resume_task_button = QPushButton("继续执行上一个任务")
-        self.resume_task_button.setEnabled(False)
-        self.resume_task_button.setToolTip("对上次被中断/未完成的任务，从断点继续执行剩下的设备")
-        self.resume_task_button.clicked.connect(self.resume_task_clicked.emit)
-
-        # 两个按钮均分整行宽度，避免组内右侧留白
-        task_row_layout.addWidget(self.stop_task_button, 1)
-        task_row_layout.addWidget(self.resume_task_button, 1)
-        return self.task_group
 
     # ---------------------------------------------------------------- 能力使能
 

@@ -353,10 +353,10 @@ class ToolService:
                 if own_connection:
                     ToolService.run_command(f"{ADB_CMD} disconnect {ip}:5555")
             else:
-                # Linux 机型（C08L/C16L/D16/D36/Q910）：
+                # Linux 常规系列（C08L/C16L/D16/D36/Q910，Q910 为 C36 定制版）：
                 #  · **无 OTA 版本**（设备端不存在 OTA 版本文件）→ 固定 N/A；
-                #  · 主版本优先协议 GetDeviceInfo 的 version.app；协议不可用回落
-                #    设备端发行版本文件 /root/Box/version/version。
+                #  · 主版本优先协议 GetDeviceInfo 的 version.app（TCP 9527）；
+                #    协议不可用回落设备端发行版本文件 /root/Box/version/version。
                 protocol_main = ""
                 if USE_PROTOCOL_QUERY and ssh_service.supports_linux_protocol(device_id):
                     try:

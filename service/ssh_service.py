@@ -3,8 +3,9 @@
 
 """Linux 设备的 SSH 直连通道（**唯一目标：一次连上就发命令**）。
 
-Linux 机型（C08L / C16L / D16 / D36 / Q910）**不支持 MagicPlayer 协议，也没有 adb**，
-取数、设置、跑脚本走 SSH；SSH 服务自身的远程开关改走 Linux SDK 1.0 消息协议（TCP 9527）。
+Linux 机型（C08L / C16L / D16 / D36 / Q910，其中 Q910 为 C36 定制版，同等对待）
+**不支持 MagicPlayer 协议，也没有 adb**，取数、设置、跑脚本走 SSH；SSH 服务自身的
+远程开关改走 Linux SDK 1.0 消息协议（TCP 9527）。
 本模块把 SSH 直连这条路收敛成一条最短路径：
 
 1. **paramiko 优先**（``requirements.txt`` 已固定依赖）：``AutoAddPolicy`` 自动接受
@@ -107,11 +108,8 @@ def is_linux_device(device_id) -> bool:
 
 
 def supports_linux_protocol(device_id) -> bool:
-    """是否可用 Linux SDK 1.0 消息协议（TCP 9527）；Q910 仅 SSH，不探 9527。"""
-    if not is_linux_device(device_id):
-        return False
-    dev_type = str(device_id).split("-")[0]
-    return dev_type != "Q910"
+    """是否可用 Linux SDK 1.0 消息协议（TCP 9527）；Linux 常规系列（含 Q910）均支持。"""
+    return is_linux_device(device_id)
 
 
 def build_linux_start_count_command() -> str:
@@ -232,7 +230,7 @@ def set_linux_ssh(host: str, enable: bool, timer_ms: int = 0, *,
         host: 设备 IP
         enable: ``True`` 开启 / ``False`` 关闭
         timer_ms: 开启时的毫秒数（``0`` 永久、``>0`` 临时；关闭时忽略）
-        device_id: 可选设备 ID（用于拦截非 Linux 与 Q910）
+        device_id: 可选设备 ID（用于拦截非 Linux 常规系列设备）
         port: 协议端口（默认 9527）
     """
     host = (host or "").strip()
@@ -241,10 +239,6 @@ def set_linux_ssh(host: str, enable: bool, timer_ms: int = 0, *,
     if device_id and not is_linux_device(device_id):
         return False, (f"设备 {device_id} 不是 Linux（常规系列）设备，"
                        f"不能使用 9527 消息协议开关 SSH")
-    dev_type = str(device_id).split("-")[0] if device_id else ""
-    if dev_type == "Q910":
-        return False, (f"设备 {device_id} 为 Q910（仅支持 SSH，未声明 9527 消息协议能力），"
-                       f"无法远程开关 SSH，请人工操作")
     verb = "开启" if enable else "关闭"
     try:
         ok, msg = linux_sdk1.set_ssh_enable(host, bool(enable), int(timer_ms), port=port)

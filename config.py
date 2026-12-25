@@ -6,7 +6,7 @@
 import os
 import sys
 
-VERSION = '1.0.7.2'
+VERSION = '1.0.7.4'
 
 # ============================================================
 # 路径计算
@@ -76,7 +76,7 @@ SUPPORTED_DEV_TYPES = (
     'C08L', 'C16H', 'H4K', 'H6', 'H8', 'D16', 'D36', 'C16L',
     'A7', 'A8', 'H20', 'H16', 'Q910',
 )
-"""支持的设备类型列表（元组，不可变；``Q910`` 为定制款 Linux 机型）。
+"""支持的设备类型列表（元组，不可变；``Q910`` 为 C36 定制版 Linux 机型，按 Linux 常规系列同等对待）。
 
 实际过滤口径见 :func:`service.device_utils.supported_device_types`：会合并
 ``device_info.json`` 中的全部型号，本元组作为兜底保留。"""
@@ -145,7 +145,7 @@ adb server 为单进程，仍要克制；但所有 adb 操作已改为「只断�
 4 台并发不会互相打断（此前全局 `adb disconnect` 会误伤并行设备）。"""
 
 LINUX_SSH_MAX_WORKERS = 4
-"""Linux 机型（C08L/C16L/D16/D36/Q910）的 SSH 并发上限。
+"""Linux 常规系列机型（C08L/C16L/D16/D36/Q910；Q910 为 C36 定制版）的 SSH 并发上限。
 
 这些设备只有 SSH 一条通道，每台是**独立连接**（paramiko 连接池按 host 隔离），
 并发 4 台可消除「多台 Linux 设备排队」的成倍等待；现场设备多为低配 ARM，

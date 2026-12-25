@@ -16,7 +16,7 @@ def test_classify_device():
 
 
 def test_q910_is_a_supported_linux_model():
-    """Q910 为定制款 Linux 机型：纳入支持清单，但归类为 linux（不走协议/ADB 提权）。"""
+    """Q910 为 C36 定制版 Linux 常规系列：按 Linux 等同处理（不走 ADB）。"""
     from config import supported_dev_types
     from service.device_utils import is_android_device
 

@@ -4,8 +4,8 @@
 """回读设备 SSH 开启状态（设备列表「SSH」列的数据来源）。
 
 - Android：MagicPlayer 协议 ``Get Development``（TCP 10001）里的 ``sshEnable``；
-- Linux 常规系列：SDK 1.0 协议 ``GetSshEnable``（TCP 9527）；
-- Q910 未声明 9527 能力 / 对应通道在「通信管理」中关闭 / 协议不可达 → ``未知``。
+- Linux 常规系列（含 Q910）：SDK 1.0 协议 ``GetSshEnable``（TCP 9527）；
+- 对应通道在「通信管理」中关闭 / 协议不可达 → ``未知``。
 
 只读查询，失败不抛异常（返回 ``未知``），调用方在后台线程里批量执行。
 """
@@ -95,8 +95,5 @@ def read_ssh_status(device_id: str, host: str, *, settings=None) -> str:
         return read_android_ssh_status(host)
     from service.ssh_service import is_linux_device  # 延迟导入避免循环
     if not is_linux_device(device_id):
-        return SSH_STATUS_UNKNOWN
-    dev_type = str(device_id).split("-")[0]
-    if dev_type == "Q910":
         return SSH_STATUS_UNKNOWN
     return read_linux_ssh_status(host)
