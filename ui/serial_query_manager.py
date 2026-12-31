@@ -108,8 +108,8 @@ class SerialQueryManager(QThread):
     SSH_REQUIRED_TYPES = frozenset({"output_log", "clean_switch", "count_init"})
     """Android 机型上仍可能回落到 SSH 的任务：派发前做 SSH 预检（失败不阻断其它通道）。"""
 
-    LINUX_PROTOCOL_ONLY_TYPES = frozenset({"time"})
-    """Linux 可完全走 9527 协议、无需 SSH 预检的任务类型（GetTimeInfo）。"""
+    LINUX_PROTOCOL_ONLY_TYPES = frozenset({"time", "screenshot"})
+    """Linux 可完全走协议、无需 SSH 预检的任务类型（GetTimeInfo / GetScreenshot2 截图）。"""
 
     # 保存活跃的设备信息刷新线程引用，防止被 GC 销毁导致 QThread 崩溃
     _active_refreshers = set()

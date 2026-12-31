@@ -11,8 +11,9 @@ import re
 from .base_window import BaseWindow
 from .control_panel import (
     CAP_CLEAR_HISTORY, CAP_COUNT_INIT, CAP_EXPORT_PROGRAM, CAP_SCREENSHOT,
-    CAP_SEND_PROGRAM, CAP_START_COUNT, ControlPanel, is_screenshot_supported,
+    CAP_SEND_PROGRAM, CAP_START_COUNT, ControlPanel,
 )
+from business.screenshot_service import screenshot_support_status
 from .device_list_view import DeviceListView
 from .device_refresh_controller import DeviceRefreshController
 from .error_log_manager import ErrorLogManager
@@ -1419,20 +1420,13 @@ class MainWindow(BaseWindow):
             non_android = [device_id for device_id in ids
                            if not is_android_device(device_id)]
 
-            unsupported_shot = [device_id for device_id in ids
-                                if not is_screenshot_supported(device_id)]
-            if unsupported_shot:
-                self.control_panel.set_capability_enabled(
-                    CAP_SCREENSHOT, False,
-                    "仅部分 Android 机型支持截图（当前设备不支持: "
-                    + ", ".join(unsupported_shot) + "）")
-            elif not (getattr(self, 'comm_settings', None)
-                      or current_settings()).listen_android_10001:
-                self.control_panel.set_capability_enabled(
-                    CAP_SCREENSHOT, False,
-                    "通信管理中已关闭 10001（Android 设备）监听，无法协议截图")
-            else:
-                self.control_panel.set_capability_enabled(CAP_SCREENSHOT, True)
+            shot_enabled, shot_reason = screenshot_support_status(
+                ids,
+                channel_enabled=bool(
+                    (getattr(self, 'comm_settings', None)
+                     or current_settings()).listen_android_10001))
+            self.control_panel.set_capability_enabled(
+                CAP_SCREENSHOT, shot_enabled, shot_reason)
 
             missing_upgrade = [
                 device_id for device_id in ids
@@ -1592,9 +1586,13 @@ class MainWindow(BaseWindow):
             return
 
         device = selected[0]
-        if not is_channel_enabled(device['id'], self.comm_settings):
-            self.log(f"设备 {device['id']} 已在通信管理中关闭对应协议监听，无法协议截图",
-                     is_warning=True)
+        shot_enabled, shot_reason = screenshot_support_status(
+            [device['id']],
+            channel_enabled=bool(
+                (getattr(self, 'comm_settings', None)
+                 or current_settings()).listen_android_10001))
+        if not shot_enabled:
+            self.log(f"无法预览截图：{shot_reason}", is_warning=True)
             return
         save_dir = self.control_panel.screenshot_path
         self.log(f"预览截图: {device['id']}（{device.get('ip', '')}）", stamp=True)
@@ -2058,7 +2056,7 @@ class MainWindow(BaseWindow):
         self.log(
             "通信管理已保存并立即生效："
             f"监听 9527（Linux）={'开' if self.comm_settings.listen_linux_9527 else '关'}；"
-            f"监听 10001（Android）={'开' if self.comm_settings.listen_android_10001 else '关'}；"
+            f"监听 10001（Android/Linux 截图）={'开' if self.comm_settings.listen_android_10001 else '关'}；"
             f"心跳周期 {self.comm_settings.heartbeat_interval_seconds} 秒"
             + ("" if saved else "（写入配置文件失败，仅本次运行生效）"),
             is_warning=not saved, stamp=True)

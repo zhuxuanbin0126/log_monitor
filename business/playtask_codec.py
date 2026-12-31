@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 from dataclasses import dataclass, field
@@ -500,6 +501,17 @@ def _build_widget(widget, by_ref, result: ConvertResult, location: str) -> dict:
         "uuid": _scalar(widget, "mUuid", ""),
     }
     handler = _WIDGET_HANDLERS.get(wtype)
+    override = _scalar(widget, "mContentJson", "")
+    if override:
+        # boo 路径：由 business.boo_program 按参考实现 UpdateJsonNode 计算完整 content
+        try:
+            content = json.loads(override)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(f"{location} 控件 content JSON 非法（{exc}）") from exc
+        if not isinstance(content, dict):
+            raise ValueError(f"{location} 控件 content JSON 不是对象")
+        base["content"] = content
+        return base
     if handler is not None:
         content = handler(widget, by_ref, result, location)
     elif wtype in PARTIAL_WIDGET_TYPES or wtype in WIDGET_LABELS:

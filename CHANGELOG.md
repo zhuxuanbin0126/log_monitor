@@ -2,6 +2,21 @@
 
 本项目采用四段版本号：`主.次.修订.构建`，与 `config.VERSION`、`version_info.txt`、Git tag 保持一致。
 
+## v1.0.7.6 (2026-12-31)
+
+### 修复
+
+- **H8 全插件下发修复**：`business/boo_program.py` 按 HDPlayer 各插件 `UpdateJsonNode` 参考实现补齐 `.boo` → PlayTask JSON 字段映射（Image/Video/Text/Clock/Calendar/Timer/Weather/Sensor/Neon/EWatch/Office/QrCode/AnimationText/Html/HdmiIn/DynamicData 等），控件内容写入中间 XML 的 `mContentJson` 后复用 `build_playtask` 产出最终 JSON；素材仅下发协议实际引用的文件（时钟/天气/日历/传感器/计时等制作机预览缓存不再误传），表格（Office）页图按实际内容 md5 命名上传；修复 H8 下发节目后控件缺失、素材不全。
+- **Linux 节目插件支持面与精确拒绝提示**：`business/linux_program_service.py` 按常规系列设备插件目录支持面校验节目插件，不支持的插件（如 LiveStream/Web/HDMI IN/Button 等）逐项给出节目/区域/控件/插件与原因（缺失对应 `.so` 等），在解析阶段直接拒绝下发，避免设备静默丢弃控件；未知插件同样明确拒绝并提示需真机确认。
+- **回读等待适配固件重启**：`business/protocol_program_service.py` 回读重试由 3×0.4s 调整为 45×1.0s，覆盖 H8 等 Android 机型协议下发 kSuccess 后自行重启播放器/系统的 20~40 秒不可达窗口；设备已在线但内容校验不一致时 3 次快速失败，不再空等；修复已成功下发被误报「回读失败」。
+- **Linux 截图片机适配（10001 HSDKProtocol GetScreenshot2）**：新增 `service/screenshot_service.py`，按 HDPlayer `ScreenShotTran`/`HSDKProtocol` 同链路完成 0x2001/0x2002 版本协商、GetIFVersion 取 guid、GetScreenshot2 分片重组与 base64 图片解码；`business/screenshot_service.py` 按 `device_info.json` 的 `截图能力` 字段（android/linux/none）统一判定链路与支持面，Linux 常规系列（C08L/C16L/D16/D36/Q910）支持协议截图且不回落 adb，A7/A8 等未启用机型给出明确原因。
+- **截图协议直连**：`ui/serial_query_manager.py` 将 `screenshot` 加入 Linux 协议直连类型，Linux 截图派发前不再 SSH 预检、不再白开一次 SSH；删除 `ui/control_panel.py` 写死的截图支持机型清单及判定函数，统一改用 `business/screenshot_service.py` 单源能力函数；通信管理弹窗/日志/按钮文案将「10001（Android 设备）」更新为同时涵盖 Linux 截图（GetScreenshot2）的事实口径。
+- **回归用例**：补充/更新截图能力单源、Linux 截图免 SSH 预检、通信管理 10001 文案、Linux 协议截图与插件校验/回读重试用例。
+
+### 部署 / 工具
+
+- 新增 `deploy/publish_download_site.py` 与 `tests/test_download_site.py`：生成浅紫主题下载主页、`/installers/` 文件页与 `latest.json`（含历史版本来源清单 `deploy/history_sources.json`），原子上传并全链路 HTTP 校验；nginx 8082 增加主页、`latest.json` 与 `/installers/`、`/patches/` 目录浏览映射（配置不含版本号）。
+
 ## v1.0.7.5 (2026-12-25)
 
 ### 界面变更

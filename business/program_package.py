@@ -52,8 +52,9 @@ WIDGET_LABELS: Dict[str, str] = {
     "Sensor": "传感器",
     "NetworkData": "网络数据",
     "Modbus": "Modbus",
+    "DynamicData": "动态数据",
 }
-"""17 类协议控件的中文名（与协议文档 §4 控件清单一致）；未列出的标签按原名展示。"""
+"""协议控件的中文名（与协议文档 §4 控件清单一致）；未列出的标签按原名展示。"""
 
 _ASSET_FIELDS = {
     "Image": ("mImagePath",),

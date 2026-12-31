@@ -159,7 +159,7 @@ def apply_runtime_flags(settings: Optional[CommSettings] = None) -> None:
                 continue
         if hasattr(module, "USE_PROTOCOL_QUERY"):
             setattr(module, "USE_PROTOCOL_QUERY", android_enabled)
-    logger.info("通信设置已应用：监听 9527（Linux）=%s，监听 10001（Android）=%s，心跳周期=%s 秒",
+    logger.info("通信设置已应用：监听 9527（Linux）=%s，监听 10001（Android/Linux 截图）=%s，心跳周期=%s 秒",
                 "开" if config.listen_linux_9527 else "关",
                 "开" if config.listen_android_10001 else "关",
                 config.heartbeat_interval_seconds)

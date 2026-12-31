@@ -222,7 +222,7 @@ def test_mainwindow_device_capability_mapping(qapp):
 
     linux = _states([{"id": "C08L-00-A0920", "ip": "192.168.81.110"}])
     assert linux[CAP_START_COUNT][0] is True
-    assert linux[CAP_SCREENSHOT][0] is False
+    assert linux[CAP_SCREENSHOT][0] is True
     # 旧「发送节目」仅 Android 可用；Linux 改用「协议发送节目」
     assert linux[CAP_SEND_PROGRAM][0] is False
     assert "Android" in linux[CAP_SEND_PROGRAM][1]
@@ -253,11 +253,19 @@ def test_mainwindow_device_capability_mapping(qapp):
 
 
 def test_screenshot_supported_models():
-    from ui.control_panel import is_screenshot_supported
+    from business.screenshot_service import is_screenshot_supported
 
     assert is_screenshot_supported("A3L-00-A0121") is True
-    assert is_screenshot_supported("C08L-00-A0920") is False
+    assert is_screenshot_supported("C08L-00-A0920") is True
     assert is_screenshot_supported("A7-00-0001") is False
+
+
+def test_control_panel_has_no_duplicate_screenshot_model_list():
+    """截图支持面只保留 business.screenshot_service 单源，面板不再写死机型清单。"""
+    import ui.control_panel as control_panel
+
+    assert not hasattr(control_panel, "SCREENSHOT_SUPPORTED_DEV_TYPES")
+    assert not hasattr(control_panel, "is_screenshot_supported")
 
 
 def test_protocol_target_problem_guides_split_and_rejects_unsupported():

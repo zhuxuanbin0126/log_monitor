@@ -294,7 +294,9 @@ def test_comm_manager_dialog_defaults_and_persistence_fields(qapp):
         manual_targets="192.168.1.10"))
     assert dialog.windowTitle() == "通信管理"
     assert dialog.listen_linux_check.text() == "监听 9527（Linux 设备）"
-    assert dialog.listen_android_check.text() == "监听 10001（Android 设备）"
+    assert dialog.listen_android_check.text() == "监听 10001（Android 设备 / Linux 截图）"
+    assert "GetScreenshot2" in dialog.listen_android_check.toolTip()
+    assert "10001" in dialog.listen_android_check.toolTip()
     assert dialog.listen_linux_check.isChecked() is False
     assert dialog.listen_android_check.isChecked() is True
     assert dialog.heartbeat_spin.value() == 5

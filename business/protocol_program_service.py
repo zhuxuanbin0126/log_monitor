@@ -51,10 +51,17 @@ STORAGE_ALIAS_PREFIX = ("/data/media/0", "/storage/emulated/0")
 """设备侧同一目录的两个挂载视角：/data/media/0 普通 shell 不可读，
 实测协议 exec（sh）可通过 /storage/emulated/0 读取同一份 MagicPlayer 目录。"""
 
-READBACK_ATTEMPTS = 3
-"""回读校验尝试次数（设备刚落盘时节目信息可能稍晚同步）"""
+READBACK_ATTEMPTS = 45
+"""回读校验等待设备回来/落盘同步的总尝试次数。
 
-READBACK_RETRY_SECONDS = 0.4
+H8 等 Android 机型协议下发 kSuccess 后会自行重启播放器/系统，实测不可达窗口约
+20~40 秒（与常规系列 Linux 重启窗口一致）；过短的 3×0.4s 会把已成功下发的节目
+误报为「回读失败」。"""
+
+READBACK_RETRY_SECONDS = 1.0
+
+READBACK_MISMATCH_ATTEMPTS = 3
+"""设备已在线并返回了内容但校验不一致时的快速失败次数（不空等重启窗口）。"""
 
 
 class ProtocolProgramError(Exception):
@@ -506,6 +513,7 @@ class ProtocolProgramService:
         expected_names = [p.get("name", "") for p in prepared.play_task.get("programs", [])]
         expected_uuids = [p.get("uuid", "") for p in prepared.play_task.get("programs", [])]
         last_error = ""
+        mismatch_count = 0
         for _attempt in range(READBACK_ATTEMPTS):
             parsed = query_keys(ip, ["Player", "PlayTaskInfo"],
                                 connect_timeout=3.0, recv_timeout=5.0)
@@ -530,6 +538,9 @@ class ProtocolProgramService:
                 last_error = (f"设备回读节目不一致：期望 {expected_names}"
                               f"（共 {len(expected_names)} 个），实际 {names}"
                               f"（programCount={count}）")
+            mismatch_count += 1
+            if mismatch_count >= READBACK_MISMATCH_ATTEMPTS:
+                break
             time.sleep(READBACK_RETRY_SECONDS)
         raise ProtocolProgramError("校验回读", last_error or "设备回读节目信息不一致")
 
@@ -556,6 +567,7 @@ class ProtocolProgramService:
         expected = {fi["name"]: fi for fi in prepared.play_task.get("files", [])}
         last_error = ""
         device_entries: Dict[str, Dict[str, str]] = {}
+        mismatch_count = 0
         for _attempt in range(READBACK_ATTEMPTS):
             triple = exec_command_triple(ip, file_list_cmd, recv_timeout=30.0)
             if triple is None:
@@ -600,8 +612,13 @@ class ProtocolProgramService:
                     for name in mismatch[:5])
                 parts.append("md5 不一致: " + detail)
             last_error = "设备 FileList.xml 与包内清单不一致：" + "；".join(parts)
+            mismatch_count += 1
+            if mismatch_count >= READBACK_MISMATCH_ATTEMPTS:
+                break
             time.sleep(READBACK_RETRY_SECONDS)
         else:
+            raise ProtocolProgramError("校验回读", last_error or "设备 FileList.xml 校验失败")
+        if not device_entries or last_error.startswith("设备 FileList.xml 与包内清单不一致"):
             raise ProtocolProgramError("校验回读", last_error or "设备 FileList.xml 校验失败")
 
         # 再对落盘文件本身做 md5sum，防止清单正确但文件内容损坏/缺失

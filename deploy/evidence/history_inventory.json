@@ -1,0 +1,436 @@
+{
+  "generated_at": "2026-12-29T10:13:52Z",
+  "tags": {
+    "stable-2026-10-19": {
+      "commit": "b0704586cd5181148eba91f526c03852d869a17d",
+      "date": "2026-10-19T13:35:09+08:00",
+      "subject": "build(release): 完成 Phase 3 发布流水线与文档收口",
+      "config_version": "1.0.6.0",
+      "has_build_release": true
+    },
+    "v1.0.6.0": {
+      "commit": "0538976b2b53c4aa285b2a7e182b63a27f2c4ae0",
+      "date": "2026-10-19T13:07:29+08:00",
+      "subject": "chore(release): 收口 v1.0.6.0 功能基线",
+      "config_version": "1.0.6.0",
+      "has_build_release": false
+    },
+    "v1.0.6.2": {
+      "commit": "fe84dcf2a47c0a92a3ef353b1f238102aed6ade4",
+      "date": "2026-10-24T17:09:39+08:00",
+      "subject": "chore(release): 版本号修订至 1.0.6.2",
+      "config_version": "1.0.6.2",
+      "has_build_release": true
+    },
+    "v1.0.6.3": {
+      "commit": "474eb6899ea3b722504c72047fa07ce2bf4dbdbd",
+      "date": "2026-10-29T15:45:20+08:00",
+      "subject": "docs(release): 更新 1.0.6.3 发布说明内容",
+      "config_version": "1.0.6.3",
+      "has_build_release": true
+    },
+    "v1.0.7.1": {
+      "commit": "b690cb27ee3d124b9749467040758cb1305c867e",
+      "date": "2026-12-22T23:19:05+08:00",
+      "subject": "docs(deploy): 记录 xuanbin 用户级 nginx 8082 下载站与客户端更新器",
+      "config_version": "1.0.7.1",
+      "has_build_release": true
+    },
+    "v1.0.7.2": {
+      "commit": "567f006a168897e949d94620239de2ec863fbda6",
+      "date": "2026-12-25T01:07:26+08:00",
+      "subject": "release: 1.0.7.2 发版（Linux 协议接入、节目导出与布局重构）",
+      "config_version": "1.0.7.2",
+      "has_build_release": true
+    },
+    "v1.0.7.4": {
+      "commit": "6cc94faacb134c0ada5d0ab17d253bc104982998",
+      "date": "2026-12-25T12:09:35+08:00",
+      "subject": "release: 1.0.7.4 布局调整与 Q910 归类",
+      "config_version": "1.0.7.4",
+      "has_build_release": true
+    },
+    "v1.0.7.5": {
+      "commit": "0ebdb01a4d0081b18f508e6b228e94a9a5098e19",
+      "date": "2026-12-25T22:19:01+08:00",
+      "subject": "docs(deploy): 收口发布树排除项与 latest 下载入口维护说明",
+      "config_version": "1.0.7.5",
+      "has_build_release": true
+    }
+  },
+  "version_matrix": [
+    {
+      "version": "1.0.6.0",
+      "tag": "stable-2026-10-19",
+      "tag_commit": "b0704586cd5181148eba91f526c03852d869a17d",
+      "classification": "需按 tag 重编",
+      "source": "按 tag 重编，非原始发布产物",
+      "note": "v1.0.6.0 标签树缺少 tools/build_release.py；按同版本 VERSION=1.0.6.0 的 stable-2026-10-19 标签的 tools/build_release.py 与 version_info.txt 重编（Python 3.11 + 该 tag requirements.txt 的 PyQt5 5.15.9），非原始发布产物",
+      "artifacts": [
+        {
+          "name": "log_monitor_v1.0.6.0.zip",
+          "rel": "installers/1.0.6.0/log_monitor_v1.0.6.0.zip",
+          "size": 60390087,
+          "sha256": "bfccdbd07b31e5b1503d7379e0ab51f5b4b1f048bd675404e8d8d45aab8f335f",
+          "source": "按 tag stable-2026-10-19 重编，非原始发布产物",
+          "uploaded_to_server": true
+        }
+      ],
+      "missing": {
+        "installer": "该版本无安装版（Inno Setup 安装版自 1.0.7.1 引入）"
+      }
+    },
+    {
+      "version": "1.0.6.2",
+      "tag": "v1.0.6.2",
+      "tag_commit": "fe84dcf2a47c0a92a3ef353b1f238102aed6ade4",
+      "classification": "需按 tag 重编",
+      "source": "按 tag 重编，非原始发布产物",
+      "note": "按 tag v1.0.6.2 的 tools/build_release.py 与 version_info.txt 重编（Python 3.11 + 该 tag requirements.txt 的 PyQt5 5.15.9），非原始发布产物",
+      "artifacts": [
+        {
+          "name": "log_monitor_v1.0.6.2.zip",
+          "rel": "installers/1.0.6.2/log_monitor_v1.0.6.2.zip",
+          "size": 30078890,
+          "sha256": "8ba1077a9ce7677e457a644444d50aad38db11d0fceca0adb5f680b8e37403d4",
+          "source": "按 tag v1.0.6.2 重编，非原始发布产物",
+          "uploaded_to_server": true
+        }
+      ],
+      "missing": {
+        "installer": "该版本无安装版（Inno Setup 安装版自 1.0.7.1 引入）"
+      }
+    },
+    {
+      "version": "1.0.6.3",
+      "tag": "v1.0.6.3",
+      "tag_commit": "474eb6899ea3b722504c72047fa07ce2bf4dbdbd",
+      "classification": "需按 tag 重编",
+      "source": "按 tag 重编，非原始发布产物",
+      "note": "按 tag v1.0.6.3 的 tools/build_release.py 与 version_info.txt 重编（Python 3.11 + 该 tag requirements.txt 的 PyQt5 5.15.9），非原始发布产物",
+      "artifacts": [
+        {
+          "name": "log_monitor_v1.0.6.3.zip",
+          "rel": "installers/1.0.6.3/log_monitor_v1.0.6.3.zip",
+          "size": 30079828,
+          "sha256": "edb04e5a51838996cb068a6e9a3a69dc706374b43216cc0b525064ce422d1ced",
+          "source": "按 tag v1.0.6.3 重编，非原始发布产物",
+          "uploaded_to_server": true
+        }
+      ],
+      "missing": {
+        "installer": "该版本无安装版（Inno Setup 安装版自 1.0.7.1 引入）"
+      }
+    },
+    {
+      "version": "1.0.7.0",
+      "tag": null,
+      "tag_commit": null,
+      "classification": "服务器已有",
+      "source": "原始产物（服务器已有）",
+      "note": "无 v1.0.7.0 标签；服务器保留原始绿色包（该版本早于 Inno Setup 安装版引入）",
+      "artifacts": [
+        {
+          "name": "log_monitor_1.0.7.0_win64.zip",
+          "rel": "installers/log_monitor_1.0.7.0_win64.zip",
+          "size": 33417625,
+          "sha256": "f40bb3c0fa0be93bb56880c8c15310d6dc9cfca573ca4cb4fa98c173c8c5639e",
+          "source": "原始产物（服务器已有）",
+          "uploaded_to_server": false
+        }
+      ],
+      "missing": {
+        "installer": "该版本无安装版（Inno Setup 安装版自 1.0.7.1 引入）"
+      }
+    },
+    {
+      "version": "1.0.7.1",
+      "tag": "v1.0.7.1",
+      "tag_commit": "b690cb27ee3d124b9749467040758cb1305c867e",
+      "classification": "服务器已有",
+      "source": "原始产物（服务器已有）",
+      "note": "服务器保留原始 setup 与绿色包（1.0.7.1 起引入 Inno Setup 安装版）",
+      "artifacts": [
+        {
+          "name": "log_monitor-1.0.7.1-setup.exe",
+          "rel": "installers/log_monitor-1.0.7.1-setup.exe",
+          "size": 34278103,
+          "sha256": "eaaf685e9e456b60c7024e75d7c0de6c8246abb2a81df8970c0a84157286e8e5",
+          "source": "原始产物（服务器已有）",
+          "uploaded_to_server": false
+        },
+        {
+          "name": "log_monitor_1.0.7.1_win64.zip",
+          "rel": "installers/log_monitor_1.0.7.1_win64.zip",
+          "size": 33590899,
+          "sha256": "dd432682e876225af0f060b65300a6283e1860348c6e3049495d8fc9163e9046",
+          "source": "原始产物（服务器已有）",
+          "uploaded_to_server": false
+        }
+      ],
+      "missing": {}
+    },
+    {
+      "version": "1.0.7.2",
+      "tag": "v1.0.7.2",
+      "tag_commit": "567f006a168897e949d94620239de2ec863fbda6",
+      "classification": "混合（原始+按 tag 重编）",
+      "source": "混合：安装包为原始产物（本地留存）；绿色包按 tag 重编，非原始发布产物",
+      "note": "setup 为本地留存原始产物（已校验可解包与文件版本号 1.0.7.2）；绿色包原始 zip 未找到，按 tag v1.0.7.2 的 tools/build_release.py 与 version_info.txt 重编（Python 3.11 + PySide6 6.8.3），非原始发布产物",
+      "artifacts": [
+        {
+          "name": "log_monitor-1.0.7.2-setup.exe",
+          "rel": "installers/1.0.7.2/log_monitor-1.0.7.2-setup.exe",
+          "size": 34420231,
+          "sha256": "58fa0e26592c9cd486206a0df0768bc8e88083315e91ac2f6e238a857a781759",
+          "source": "原始产物（本地留存）",
+          "uploaded_to_server": true
+        },
+        {
+          "name": "log_monitor_1.0.7.2_win64.zip",
+          "rel": "installers/1.0.7.2/log_monitor_1.0.7.2_win64.zip",
+          "size": 33736897,
+          "sha256": "7a8cadf7a504ef5a0c1bbc0cf72d966f39dfb2aab103aa131bb1ad854c5c880b",
+          "source": "按 tag v1.0.7.2 重编，非原始发布产物",
+          "uploaded_to_server": true
+        }
+      ],
+      "missing": {}
+    },
+    {
+      "version": "1.0.7.4",
+      "tag": "v1.0.7.4",
+      "tag_commit": "6cc94faacb134c0ada5d0ab17d253bc104982998",
+      "classification": "服务器已有",
+      "source": "原始产物（服务器已有）",
+      "note": "服务器保留原始 setup 与绿色包；本地留存副本与服务器落盘 SHA256 一致",
+      "artifacts": [
+        {
+          "name": "log_monitor-1.0.7.4-setup.exe",
+          "rel": "installers/log_monitor-1.0.7.4-setup.exe",
+          "size": 34422006,
+          "sha256": "a1649f155816f1baced21178e3619cf4d5ab38e967cc9440316dccab0abdfb74",
+          "source": "原始产物（服务器已有）",
+          "uploaded_to_server": false
+        },
+        {
+          "name": "log_monitor_1.0.7.4_win64.zip",
+          "rel": "installers/log_monitor_1.0.7.4_win64.zip",
+          "size": 33737305,
+          "sha256": "2c3821eb8a71019b52bea799c93fee60f4480d1168b9d6ba4d6b32a0d8ceba38",
+          "source": "原始产物（服务器已有）",
+          "uploaded_to_server": false
+        }
+      ],
+      "missing": {}
+    },
+    {
+      "version": "1.0.7.5",
+      "tag": "v1.0.7.5",
+      "tag_commit": "0ebdb01a4d0081b18f508e6b228e94a9a5098e19",
+      "classification": "当前版本（服务器已有）",
+      "source": "服务器已有原始产物（当前 latest 指针 1.0.7.5 保持不变）",
+      "note": "GitHub Release v1.0.7.5 另有 CI 构建附件（log_monitor.exe 35655988 / zip 40139860），与服务器当前本地构建产物哈希不同；按不覆盖原则保留服务器现有产物",
+      "artifacts": [
+        {
+          "name": "log_monitor-1.0.7.5-setup.exe",
+          "rel": "installers/log_monitor-1.0.7.5-setup.exe",
+          "size": 34447857,
+          "sha256": "b6837e2c51ca8cab0cd6651fa3f124498892495ffeb7d3195844ef816619e655",
+          "source": "原始产物（服务器已有）"
+        },
+        {
+          "name": "log_monitor_1.0.7.5_win64.zip",
+          "rel": "installers/log_monitor_1.0.7.5_win64.zip",
+          "size": 33765097,
+          "sha256": "6c9ebdbc9646dfe75112c6d962bbb4dd95ab66ca71ac442441093c21e9f045a2",
+          "source": "原始产物（服务器已有）"
+        }
+      ],
+      "missing": {}
+    }
+  ],
+  "github_releases": {
+    "repository": "zhuxuanbin0126/log_monitor",
+    "observed_releases": [
+      {
+        "tag_name": "v1.0.7.5",
+        "publishedAt": "2026-12-25T14:07:07Z",
+        "assets": [
+          {
+            "name": "log_monitor.exe",
+            "size": 35655988,
+            "sha256": "158d2675ffb3996625e013fc8a7745309b8804d1a783fdcfe6b3bca1f211988d",
+            "url": "https://github.com/zhuxuanbin0126/log_monitor/releases/download/v1.0.7.5/log_monitor.exe"
+          },
+          {
+            "name": "log_monitor_1.0.7.5_win64.zip",
+            "size": 40139860,
+            "sha256": "d0d61f07d7d773ad188181e2cdda82a6cd7d05a0b57fc018106ca74a4ea5aaba",
+            "url": "https://github.com/zhuxuanbin0126/log_monitor/releases/download/v1.0.7.5/log_monitor_1.0.7.5_win64.zip"
+          }
+        ]
+      }
+    ],
+    "workflow_publishes_assets": ".github/workflows/release.yml runs tools/build_release.py and gh release create/upload log_monitor.exe + log_monitor_<ver>_win64.zip for tags v*; only v1.0.7.5 release exists."
+  },
+  "gitee_releases": {
+    "repository": "yuwei2025/log_monitor",
+    "result": "仓库匿名不可见：API /repos/yuwei2025/log_monitor/releases 返回 Not Found Project，网页 releases 403，用户 public_repos=0；SSH 仅可列 tags；release.yml 仅发布 GitHub Release。未取得任何 gitee release 附件。"
+  },
+  "local_candidates": {
+    "original": [
+      "temp_work/_installer_out/log_monitor-1.0.7.2-setup.exe (原始产物，已解包校验 40/40 SHA256SUMS，文件版本 1.0.7.2)",
+      "temp_work/_installer_out/log_monitor-1.0.7.4-setup.exe (与服务器一致)",
+      "temp_work/release_work_1075/log_monitor_1.0.7.4_win64.zip (与服务器一致)",
+      "temp_work/_installer_out/log_monitor-1.0.7.5-setup.exe / release/log_monitor_1.0.7.5_win64.zip (当前版本)"
+    ],
+    "rebuilt": [
+      "temp_work/rebuild/stable-2026-10-19/release/log_monitor_v1.0.6.0.zip",
+      "temp_work/rebuild/v1.0.6.2/release/log_monitor_v1.0.6.2.zip",
+      "temp_work/rebuild/v1.0.6.3/release/log_monitor_v1.0.6.3.zip",
+      "temp_work/rebuild/v1.0.7.2/release/log_monitor_1.0.7.2_win64.zip"
+    ],
+    "excluded_pre_git_untagged": [
+      "log_monitor(V1.0.3.0)",
+      "log_monitor(V1.0.3.1)",
+      "log_monitor(V1.0.4.0)/设备监控系统_V1.0.4.0.zip",
+      "log_monitor(V1.0.5.0)",
+      "log_monitor(V1.0.6.1) (仅源码无产物)",
+      "20250908/20260210/20260211/20260224 与 log_monitor_backup_20260224_141044.zip (1.0.5 前旧存档，不在 tag 清单)"
+    ]
+  },
+  "server_after": {
+    "current": "1.0.7.5",
+    "previous": "1.0.7.4",
+    "releases": [
+      "1.0.6.0",
+      "1.0.6.2",
+      "1.0.6.3",
+      "1.0.7.0",
+      "1.0.7.1",
+      "1.0.7.2",
+      "1.0.7.4",
+      "1.0.7.5"
+    ],
+    "manifest_version": "1.0.7.5",
+    "manifest_file_count": 43,
+    "hashes": {
+      "state/current": "8121c04a37ee4eba8a5d62d7a29cf698f828bc6f261d3ebd1b388bc707826a32",
+      "state/previous": "a0b337fa6c553c47cf53ec747ecbc21fb116505ad0366b2af2da27683f05c3e4",
+      "feed/manifest.json": "ced182e959b874e77b05e7a74829d24c58c3f769592c8065e7b46eb28cf0f10f",
+      "feed/releases.json": "bd192f9fb5f030c4b4e787ac3166d14418f2231b5452782005c70c716d32cc01"
+    },
+    "nested_installers": {
+      "installers/1.0.6.0/log_monitor_v1.0.6.0.zip": {
+        "size": 60390087,
+        "sha256": "bfccdbd07b31e5b1503d7379e0ab51f5b4b1f048bd675404e8d8d45aab8f335f"
+      },
+      "installers/1.0.6.2/log_monitor_v1.0.6.2.zip": {
+        "size": 30078890,
+        "sha256": "8ba1077a9ce7677e457a644444d50aad38db11d0fceca0adb5f680b8e37403d4"
+      },
+      "installers/1.0.6.3/log_monitor_v1.0.6.3.zip": {
+        "size": 30079828,
+        "sha256": "edb04e5a51838996cb068a6e9a3a69dc706374b43216cc0b525064ce422d1ced"
+      },
+      "installers/1.0.7.2/log_monitor-1.0.7.2-setup.exe": {
+        "size": 34420231,
+        "sha256": "58fa0e26592c9cd486206a0df0768bc8e88083315e91ac2f6e238a857a781759"
+      },
+      "installers/1.0.7.2/log_monitor_1.0.7.2_win64.zip": {
+        "size": 33736897,
+        "sha256": "7a8cadf7a504ef5a0c1bbc0cf72d966f39dfb2aab103aa131bb1ad854c5c880b"
+      },
+      "installers/latest/log_monitor_win64.zip": {
+        "size": 33765097,
+        "sha256": "6c9ebdbc9646dfe75112c6d962bbb4dd95ab66ca71ac442441093c21e9f045a2"
+      },
+      "installers/latest/setup.exe": {
+        "size": 34447857,
+        "sha256": "b6837e2c51ca8cab0cd6651fa3f124498892495ffeb7d3195844ef816619e655"
+      }
+    }
+  },
+  "autoindex_checks": {
+    "1.0.6.0": {
+      "url": "http://192.168.1.23:8082/installers/1.0.6.0/",
+      "status": 200,
+      "contains": {
+        "log_monitor_v1.0.6.0.zip": true
+      }
+    },
+    "1.0.6.2": {
+      "url": "http://192.168.1.23:8082/installers/1.0.6.2/",
+      "status": 200,
+      "contains": {
+        "log_monitor_v1.0.6.2.zip": true
+      }
+    },
+    "1.0.6.3": {
+      "url": "http://192.168.1.23:8082/installers/1.0.6.3/",
+      "status": 200,
+      "contains": {
+        "log_monitor_v1.0.6.3.zip": true
+      }
+    },
+    "1.0.7.2": {
+      "url": "http://192.168.1.23:8082/installers/1.0.7.2/",
+      "status": 200,
+      "contains": {
+        "log_monitor-1.0.7.2-setup.exe": true,
+        "log_monitor_1.0.7.2_win64.zip": true
+      }
+    }
+  },
+  "served_latest": {
+    "version": "1.0.7.5",
+    "history_versions": [
+      "1.0.7.4",
+      "1.0.7.2",
+      "1.0.7.1",
+      "1.0.7.0",
+      "1.0.6.3",
+      "1.0.6.2",
+      "1.0.6.0"
+    ],
+    "history_count": 7,
+    "keys": [
+      "schema",
+      "version",
+      "previous",
+      "generated_at",
+      "public_base",
+      "feed_base_url",
+      "installer",
+      "portable_zip",
+      "patch",
+      "history"
+    ]
+  },
+  "history_upload": {
+    "uploaded_at": "2026-12-29T10:06:29Z",
+    "files": {
+      "installers/1.0.6.0/log_monitor_v1.0.6.0.zip": {
+        "size": 60390087,
+        "sha256": "bfccdbd07b31e5b1503d7379e0ab51f5b4b1f048bd675404e8d8d45aab8f335f"
+      },
+      "installers/1.0.6.2/log_monitor_v1.0.6.2.zip": {
+        "size": 30078890,
+        "sha256": "8ba1077a9ce7677e457a644444d50aad38db11d0fceca0adb5f680b8e37403d4"
+      },
+      "installers/1.0.6.3/log_monitor_v1.0.6.3.zip": {
+        "size": 30079828,
+        "sha256": "edb04e5a51838996cb068a6e9a3a69dc706374b43216cc0b525064ce422d1ced"
+      },
+      "installers/1.0.7.2/log_monitor-1.0.7.2-setup.exe": {
+        "size": 34420231,
+        "sha256": "58fa0e26592c9cd486206a0df0768bc8e88083315e91ac2f6e238a857a781759"
+      },
+      "installers/1.0.7.2/log_monitor_1.0.7.2_win64.zip": {
+        "size": 33736897,
+        "sha256": "7a8cadf7a504ef5a0c1bbc0cf72d966f39dfb2aab103aa131bb1ad854c5c880b"
+      }
+    }
+  }
+}

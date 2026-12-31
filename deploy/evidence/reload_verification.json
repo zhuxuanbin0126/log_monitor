@@ -1,0 +1,42 @@
+{
+  "verified_at": "2026-12-29T10:09:16+00:00",
+  "pids_before": {
+    "LM_MASTER": "3862348",
+    "LM_WORKERS": "38679",
+    "AT_MASTER": "2880352",
+    "AT_WORKERS": "3138177 3138178"
+  },
+  "pids_after": {
+    "LM_MASTER": "3862348",
+    "LM_WORKERS": "160948",
+    "AT_MASTER": "2880352",
+    "AT_WORKERS": "3138177 3138178"
+  },
+  "master_pid_unchanged": true,
+  "worker_pid_changed": true,
+  "asynctool_pids_unchanged": true,
+  "nginx_t_rc": 0,
+  "nginx_t_output": "============================================================\n  ones 服务器\n------------------------------------------------------------\n  首次登录必须修改密码：\n    请按系统提示操作，修改完成后重新登录。\n\n  新密码要求：至少 8 位，不能与用户名相同。\n============================================================\nnginx: [alert] could not open error log file: open() \"/var/log/nginx/error.log\" failed (13: Permission denied)\nnginx: the configuration file /data/dept/testwork/log_monitor/bin/nginx-log-monitor.conf syntax is ok\nnginx: configuration file /data/dept/testwork/log_monitor/bin/nginx-log-monitor.conf test is successful",
+  "reload_rc": 0,
+  "reload_output": "============================================================\n  ones 服务器\n------------------------------------------------------------\n  首次登录必须修改密码：\n    请按系统提示操作，修改完成后重新登录。\n\n  新密码要求：至少 8 位，不能与用户名相同。\n============================================================\nnginx: [alert] could not open error log file: open() \"/var/log/nginx/error.log\" failed (13: Permission denied)\n2026/12/29 10:09:13 [notice] 160947#160947: signal process started",
+  "continuous_requests": {
+    "log_monitor_8082": {
+      "url": "http://192.168.1.23:8082/feed/manifest.json",
+      "requests": 95,
+      "non_200": 0,
+      "success_rate": 1.0,
+      "kinds": [
+        "200"
+      ]
+    },
+    "asynctool_8085": {
+      "url": "http://192.168.1.23:8085/",
+      "requests": 82,
+      "non_200": 0,
+      "success_rate": 1.0,
+      "kinds": [
+        "200"
+      ]
+    }
+  }
+}

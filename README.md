@@ -30,13 +30,13 @@
 - **实时状态显示**：状态栏实时显示监控状态和设备数量
 - **彩色日志**：正常消息(黑色)、警告消息(黄色)、错误消息(红色)
 - **批量操作**：支持设备多选、全选、批量查询和监控
-- **屏幕截图**：支持对安卓设备进行屏幕截图，可在监控时自动截图或手动触发截图
+- **屏幕截图**：支持 Android 机型（协议 `ReadBack ScreenShot`）与 Linux 常规系列（协议 `GetScreenshot2`，TCP 10001）屏幕截图，可在监控时自动截图或手动触发截图；支持面由 `device_info.json` 的 `截图能力` 字段统一维护
 
 ### 6. 自动截图功能
-- **支持的设备类型**：H6、H8、H4K、B6L、B8L、A4L、A5L、A6L、C16H
+- **支持的设备类型**：按 `device_info.json` 的 `截图能力` 字段判定（Android 协议截图 / Linux 常规系列协议截图 / 未启用）
 - **截图保存路径**：存储在output/screenshot目录，按设备ID分类
 - **自动与手动模式**：监控时自动截图或手动触发截图
-- **授权问题处理**：自动解决设备未授权问题，提高截图成功率
+- **授权问题处理**：Android 协议不可用时回落 adb 截屏并自动解决设备未授权问题
 
 ## 📦 项目结构
 
@@ -311,7 +311,14 @@ pyinstaller log_monitor.spec
 
 ## 📝 更新日志
 
-### v1.0.7.5 (当前版本)
+### v1.0.7.6 (当前版本)
+- ✅ **H8 全插件下发修复**：`.boo` 节目按 HDPlayer 各插件 `UpdateJsonNode` 参考实现补齐 PlayTask JSON 字段映射（Image/Video/Text/Clock/Calendar/Timer/Weather/Sensor/Neon/EWatch/Office/QrCode/AnimationText/Html/HdmiIn/DynamicData 等），控件内容写入 `mContentJson` 后复用 `build_playtask`；素材仅下发协议实际引用的文件，预览缓存不再误传，表格页图按实际内容 md5 命名上传
+- ✅ **Linux 节目插件支持面与精确拒绝提示**：按常规系列设备插件目录支持面校验节目插件，不支持的插件（LiveStream/Web/HDMI IN/Button 等）逐项给出节目/区域/控件/插件与原因并在解析阶段拒绝下发，避免设备静默丢弃控件
+- ✅ **回读等待适配固件重启**：协议发送节目回读重试由 3×0.4s 调整为 45×1.0s，覆盖 H8 等 Android 机型下发成功后自行重启的 20~40 秒不可达窗口；设备在线但校验不一致时 3 次快速失败，修复已成功下发误报「回读失败」
+- ✅ **Linux 截图片机适配（10001 HSDKProtocol GetScreenshot2）**：新增 Linux 常规系列协议截图链路（0x2001/0x2002 协商 → GetIFVersion → GetScreenshot2 分片重组 → base64 图片解码）；截图能力统一由 `device_info.json` 的 `截图能力` 字段（android/linux/none）判定，C08L/C16L/D16/D36/Q910 等 Linux 机型支持截图且不回落 adb，A7/A8 等明确提示未启用
+- ✅ **截图协议直连与单一来源**：Linux 截图加入协议直连类型，派发前不再 SSH 预检；删除 `ui/control_panel.py` 写死机型清单，统一改用 `business/screenshot_service.py` 能力函数；通信管理 10001 文案更新为同时涵盖 Android 设备与 Linux 截图
+
+### v1.0.7.5
 - ✅ **修复设备型号筛选变更闪退**：刷新控制器引入代次隔离与扫描单飞，每次筛选/刷新/取消递增代次，旧代次的扫描线程与信息补全结果一律丢弃，不再回写新表；旧线程/补全池等真正退出后再释放，杜绝 `QThread: Destroyed while thread is still running`；连续输入 300ms 合并为一次新扫描，扫描期间禁用刷新/查询/监控入口但筛选框可编辑
 - ✅ **旧代次结果回写与并发收尾**：扫描线程、补全任务、后台心跳绑定代次校验，停止/重启瞬间的过期结果直接丢弃；补全重试在停止后立即让出；UDP 找卡 `select` 单次等待 0.1s 提升取消响应；查询/批量任务期间暂停后台心跳
 - ✅ **关窗线程收尾**：关窗时先等待查询、异步刷新、首次检查、批量开关 ADB/SSH、协议发送、节目导出、清理历史、截图预览、节目解析、协议探测与更新检查线程真正退出，再关闭共享 SSH 连接池；`deleteLater` 改在线程退出后的 `finished` 回调中执行

@@ -43,10 +43,11 @@ class CommManagerDialog(QDialog):
             "（SSH 开关/回读、协议发送节目等）；关闭后相关按钮禁用并提示原因")
         self.listen_linux_check.setChecked(self._settings.listen_linux_9527)
 
-        self.listen_android_check = QCheckBox("监听 10001（Android 设备）")
+        self.listen_android_check = QCheckBox("监听 10001（Android 设备 / Linux 截图）")
         self.listen_android_check.setToolTip(
-            "开启后允许对 Android 设备使用 10001 协议通道（MagicPlayer：查询/校时/截图/\n"
-            "协议发送节目/ADB 与 SSH 开关等）；关闭后协议相关操作禁用，查询回落 ADB/SSH")
+            "开启后允许使用 10001 协议通道：Android 设备（MagicPlayer：查询/校时/截图/\n"
+            "协议发送节目/ADB 与 SSH 开关等）与 Linux 常规系列截图（GetScreenshot2）；\n"
+            "关闭后协议相关操作禁用，Android 查询回落 ADB/SSH、Linux 截图不可用")
         self.listen_android_check.setChecked(self._settings.listen_android_10001)
 
         heartbeat_row = QHBoxLayout()

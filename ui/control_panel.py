@@ -5,20 +5,6 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtCore import Qt, Signal
 from config import default_dev_type, supported_dev_types
-from service.device_utils import is_android_device
-
-SCREENSHOT_SUPPORTED_DEV_TYPES = frozenset({
-    "H6", "H8", "H4K", "B6L", "B8L", "B8H", "A3L", "A4L", "A5L", "A6L",
-    "C16H", "H16", "H20",
-})
-"""支持截图的机型前缀（口径同 ScreenshotService.capture_screenshot）。"""
-
-
-def is_screenshot_supported(device_id):
-    """该设备是否支持截图（机型在支持列表内且为 Android）。"""
-    dev_type_prefix = device_id.split('-')[0] if '-' in device_id else device_id
-    return (dev_type_prefix in SCREENSHOT_SUPPORTED_DEV_TYPES
-            and is_android_device(device_id))
 
 # 能力标识：统一「设备能力 → 控件」映射（主窗口按选中设备刷新，面板合并
 # 监控/任务状态后应用到按钮，并把禁用原因写入 tooltip 与状态栏）
@@ -138,7 +124,7 @@ class ControlPanel(QWidget):
         # 通信管理：手动找卡、监听 9527/10001 开关、心跳周期统一收进弹窗
         self.comm_button = QPushButton("通信管理")
         self.comm_button.setToolTip(
-            "通信管理：手动找卡（IP/区间/CIDR）、监听 9527（Linux）/10001（Android）开关、\n"
+            "通信管理：手动找卡（IP/区间/CIDR）、监听 9527（Linux）/10001（Android 设备与 Linux 截图）开关、\n"
             "心跳包周期设置；保存后立即生效并持久化")
         self.comm_button.clicked.connect(self.comm_manage_clicked.emit)
 

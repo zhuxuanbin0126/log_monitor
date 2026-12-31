@@ -1,0 +1,210 @@
+{
+  "schema": 1,
+  "version": "1.0.7.5",
+  "previous": "1.0.7.4",
+  "generated_at": "2026-12-29T10:10:53+00:00",
+  "public_base": "http://192.168.1.23:8082",
+  "feed_base_url": "http://192.168.1.23:8082",
+  "installer": {
+    "name": "log_monitor-1.0.7.5-setup.exe",
+    "rel": "installers/log_monitor-1.0.7.5-setup.exe",
+    "url": "http://192.168.1.23:8082/installers/log_monitor-1.0.7.5-setup.exe",
+    "size": 34447857,
+    "size_mb": "32.85 MB",
+    "sha256": "b6837e2c51ca8cab0cd6651fa3f124498892495ffeb7d3195844ef816619e655"
+  },
+  "portable_zip": {
+    "name": "log_monitor_1.0.7.5_win64.zip",
+    "rel": "installers/log_monitor_1.0.7.5_win64.zip",
+    "url": "http://192.168.1.23:8082/installers/log_monitor_1.0.7.5_win64.zip",
+    "size": 33765097,
+    "size_mb": "32.20 MB",
+    "sha256": "6c9ebdbc9646dfe75112c6d962bbb4dd95ab66ca71ac442441093c21e9f045a2"
+  },
+  "patch": {
+    "name": "1.0.7.4__1.0.7.5.zip",
+    "rel": "patches/1.0.7.4__1.0.7.5.zip",
+    "url": "http://192.168.1.23:8082/patches/1.0.7.4__1.0.7.5.zip",
+    "size": 29056924,
+    "size_mb": "27.71 MB",
+    "sha256": "b33c6c121b38f00f9f0982062ab5aaf7d5f1b6880a7e5261078be8e0389f51aa"
+  },
+  "history": [
+    {
+      "version": "1.0.7.4",
+      "date": "2026-12-25",
+      "tag": "v1.0.7.4",
+      "source": "原始产物（服务器已有）",
+      "source_note": "服务器保留原始 setup 与绿色包；本地留存副本与服务器落盘 SHA256 一致",
+      "sources": {
+        "installer": "原始产物（服务器已有）",
+        "portable_zip": "原始产物（服务器已有）"
+      },
+      "installer": {
+        "name": "log_monitor-1.0.7.4-setup.exe",
+        "rel": "installers/log_monitor-1.0.7.4-setup.exe",
+        "url": "http://192.168.1.23:8082/installers/log_monitor-1.0.7.4-setup.exe",
+        "size": 34422006,
+        "size_mb": "32.83 MB",
+        "sha256": "a1649f155816f1baced21178e3619cf4d5ab38e967cc9440316dccab0abdfb74"
+      },
+      "portable_zip": {
+        "name": "log_monitor_1.0.7.4_win64.zip",
+        "rel": "installers/log_monitor_1.0.7.4_win64.zip",
+        "url": "http://192.168.1.23:8082/installers/log_monitor_1.0.7.4_win64.zip",
+        "size": 33737305,
+        "size_mb": "32.17 MB",
+        "sha256": "2c3821eb8a71019b52bea799c93fee60f4480d1168b9d6ba4d6b32a0d8ceba38"
+      },
+      "missing": {}
+    },
+    {
+      "version": "1.0.7.2",
+      "date": "2026-12-25",
+      "tag": "v1.0.7.2",
+      "source": "混合：安装包为原始产物（本地留存）；绿色包按 tag 重编，非原始发布产物",
+      "source_note": "setup 为本地留存原始产物（已校验可解包与文件版本号 1.0.7.2）；绿色包原始 zip 未找到，按 tag v1.0.7.2 的 tools/build_release.py 与 version_info.txt 重编（Python 3.11 + PySide6 6.8.3），非原始发布产物",
+      "sources": {
+        "installer": "原始产物（本地留存）",
+        "portable_zip": "按 tag v1.0.7.2 重编，非原始发布产物"
+      },
+      "installer": {
+        "name": "log_monitor-1.0.7.2-setup.exe",
+        "rel": "installers/1.0.7.2/log_monitor-1.0.7.2-setup.exe",
+        "url": "http://192.168.1.23:8082/installers/1.0.7.2/log_monitor-1.0.7.2-setup.exe",
+        "size": 34420231,
+        "size_mb": "32.83 MB",
+        "sha256": "58fa0e26592c9cd486206a0df0768bc8e88083315e91ac2f6e238a857a781759"
+      },
+      "portable_zip": {
+        "name": "log_monitor_1.0.7.2_win64.zip",
+        "rel": "installers/1.0.7.2/log_monitor_1.0.7.2_win64.zip",
+        "url": "http://192.168.1.23:8082/installers/1.0.7.2/log_monitor_1.0.7.2_win64.zip",
+        "size": 33736897,
+        "size_mb": "32.17 MB",
+        "sha256": "7a8cadf7a504ef5a0c1bbc0cf72d966f39dfb2aab103aa131bb1ad854c5c880b"
+      },
+      "missing": {}
+    },
+    {
+      "version": "1.0.7.1",
+      "date": "2026-12-22",
+      "tag": "v1.0.7.1",
+      "source": "原始产物（服务器已有）",
+      "source_note": "服务器保留原始 setup 与绿色包（1.0.7.1 起引入 Inno Setup 安装版）",
+      "sources": {
+        "installer": "原始产物（服务器已有）",
+        "portable_zip": "原始产物（服务器已有）"
+      },
+      "installer": {
+        "name": "log_monitor-1.0.7.1-setup.exe",
+        "rel": "installers/log_monitor-1.0.7.1-setup.exe",
+        "url": "http://192.168.1.23:8082/installers/log_monitor-1.0.7.1-setup.exe",
+        "size": 34278103,
+        "size_mb": "32.69 MB",
+        "sha256": "eaaf685e9e456b60c7024e75d7c0de6c8246abb2a81df8970c0a84157286e8e5"
+      },
+      "portable_zip": {
+        "name": "log_monitor_1.0.7.1_win64.zip",
+        "rel": "installers/log_monitor_1.0.7.1_win64.zip",
+        "url": "http://192.168.1.23:8082/installers/log_monitor_1.0.7.1_win64.zip",
+        "size": 33590899,
+        "size_mb": "32.03 MB",
+        "sha256": "dd432682e876225af0f060b65300a6283e1860348c6e3049495d8fc9163e9046"
+      },
+      "missing": {}
+    },
+    {
+      "version": "1.0.7.0",
+      "date": "2026-11-13",
+      "tag": "",
+      "source": "原始产物（服务器已有）",
+      "source_note": "无 v1.0.7.0 标签；服务器保留原始绿色包（该版本早于 Inno Setup 安装版引入）",
+      "sources": {
+        "installer": null,
+        "portable_zip": "原始产物（服务器已有）"
+      },
+      "installer": null,
+      "portable_zip": {
+        "name": "log_monitor_1.0.7.0_win64.zip",
+        "rel": "installers/log_monitor_1.0.7.0_win64.zip",
+        "url": "http://192.168.1.23:8082/installers/log_monitor_1.0.7.0_win64.zip",
+        "size": 33417625,
+        "size_mb": "31.87 MB",
+        "sha256": "f40bb3c0fa0be93bb56880c8c15310d6dc9cfca573ca4cb4fa98c173c8c5639e"
+      },
+      "missing": {
+        "installer": "该版本无安装版（Inno Setup 安装版自 1.0.7.1 引入）"
+      }
+    },
+    {
+      "version": "1.0.6.3",
+      "date": "2026-10-29",
+      "tag": "v1.0.6.3",
+      "source": "按 tag 重编，非原始发布产物",
+      "source_note": "按 tag v1.0.6.3 的 tools/build_release.py 与 version_info.txt 重编（Python 3.11 + 该 tag requirements.txt 的 PyQt5 5.15.9），非原始发布产物",
+      "sources": {
+        "installer": null,
+        "portable_zip": "按 tag v1.0.6.3 重编，非原始发布产物"
+      },
+      "installer": null,
+      "portable_zip": {
+        "name": "log_monitor_v1.0.6.3.zip",
+        "rel": "installers/1.0.6.3/log_monitor_v1.0.6.3.zip",
+        "url": "http://192.168.1.23:8082/installers/1.0.6.3/log_monitor_v1.0.6.3.zip",
+        "size": 30079828,
+        "size_mb": "28.69 MB",
+        "sha256": "edb04e5a51838996cb068a6e9a3a69dc706374b43216cc0b525064ce422d1ced"
+      },
+      "missing": {
+        "installer": "该版本无安装版（Inno Setup 安装版自 1.0.7.1 引入）"
+      }
+    },
+    {
+      "version": "1.0.6.2",
+      "date": "2026-10-24",
+      "tag": "v1.0.6.2",
+      "source": "按 tag 重编，非原始发布产物",
+      "source_note": "按 tag v1.0.6.2 的 tools/build_release.py 与 version_info.txt 重编（Python 3.11 + 该 tag requirements.txt 的 PyQt5 5.15.9），非原始发布产物",
+      "sources": {
+        "installer": null,
+        "portable_zip": "按 tag v1.0.6.2 重编，非原始发布产物"
+      },
+      "installer": null,
+      "portable_zip": {
+        "name": "log_monitor_v1.0.6.2.zip",
+        "rel": "installers/1.0.6.2/log_monitor_v1.0.6.2.zip",
+        "url": "http://192.168.1.23:8082/installers/1.0.6.2/log_monitor_v1.0.6.2.zip",
+        "size": 30078890,
+        "size_mb": "28.69 MB",
+        "sha256": "8ba1077a9ce7677e457a644444d50aad38db11d0fceca0adb5f680b8e37403d4"
+      },
+      "missing": {
+        "installer": "该版本无安装版（Inno Setup 安装版自 1.0.7.1 引入）"
+      }
+    },
+    {
+      "version": "1.0.6.0",
+      "date": "2026-10-20",
+      "tag": "stable-2026-10-19",
+      "source": "按 tag 重编，非原始发布产物",
+      "source_note": "v1.0.6.0 标签树缺少 tools/build_release.py；按同版本 VERSION=1.0.6.0 的 stable-2026-10-19 标签的 tools/build_release.py 与 version_info.txt 重编（Python 3.11 + 该 tag requirements.txt 的 PyQt5 5.15.9），非原始发布产物",
+      "sources": {
+        "installer": null,
+        "portable_zip": "按 tag stable-2026-10-19 重编，非原始发布产物"
+      },
+      "installer": null,
+      "portable_zip": {
+        "name": "log_monitor_v1.0.6.0.zip",
+        "rel": "installers/1.0.6.0/log_monitor_v1.0.6.0.zip",
+        "url": "http://192.168.1.23:8082/installers/1.0.6.0/log_monitor_v1.0.6.0.zip",
+        "size": 60390087,
+        "size_mb": "57.59 MB",
+        "sha256": "bfccdbd07b31e5b1503d7379e0ab51f5b4b1f048bd675404e8d8d45aab8f335f"
+      },
+      "missing": {
+        "installer": "该版本无安装版（Inno Setup 安装版自 1.0.7.1 引入）"
+      }
+    }
+  ]
+}

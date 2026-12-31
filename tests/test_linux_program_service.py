@@ -465,3 +465,134 @@ def test_import_linux_program_via_ssh_opens_and_restores_ssh(tmp_path, monkeypat
     assert calls["ensure"] == [("192.168.81.110", "C08L-00-A0920")]
     assert calls["restore"] == [("192.168.81.110", False, 0, "C08L-00-A0920")]
     assert "临时开启" in result.data
+
+
+def _linux_boo(widget_type: str, widget_attrs: str = "", widget_lists: str = "",
+               scene_name: str = "节目1", area_name: str = "区域1",
+               widget_name: str = "控件1") -> str:
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<Node Level="1" Type="HD_Controller_Plugin">
+  <Attribute Name="DeviceModel">C08L</Attribute>
+  <Attribute Name="Width">1024</Attribute><Attribute Name="Height">192</Attribute>
+  <Node Level="2" Type="HD_OrdinaryScene_Plugin">
+    <Attribute Name="__NAME__">{scene_name}</Attribute>
+    <Node Level="3" Type="HD_Frame_Plugin">
+      <Attribute Name="Width">512</Attribute><Attribute Name="Height">192</Attribute>
+      <Attribute Name="__NAME__">{area_name}</Attribute>
+      <Node Level="4" Type="{widget_type}">
+        <Attribute Name="__NAME__">{widget_name}</Attribute>
+        {widget_attrs}
+        {widget_lists}
+      </Node>
+    </Node>
+  </Node>
+</Node>"""
+
+
+def test_linux_supported_plugin_mapping_covers_reference_face():
+    """参考源码 SuportController + C08L 设备插件目录确认的常规系列支持面可识别。"""
+    from xml.etree import ElementTree
+    supported = [
+        "HD_Video_Plugin", "HD_Photo_Plugin", "HD_Text_Plugin", "HD_SingleLineText_Plugin",
+        "HD_Clock_Plugin", "HD_CALENDAR_Plugin", "HD_Time_Plugin", "HD_Weather_Plugin",
+        "HD_Sensor_Plugin", "HD_animationText_Plugin", "HD_Neon_Plugin", "HD_TABLE_Plugin",
+        "HD_EWATCH_Plugin", "HD_DynamicData_Plugin", "HD_Document_Plugin", "HD_WPS_Plugin",
+        "HD_Text3D_Plugin", "HD_NetworkData_Plugin", "HD_Modbus_Plugin",
+        "HD_Humidity_Plugin", "HD_Temperature_Plugin",
+    ]
+    for raw in supported:
+        assert raw in service_mod.LINUX_SUPPORTED_PLUGIN_TYPES
+        root = ElementTree.fromstring(_linux_boo(raw))
+        service_mod.validate_linux_plugins(root)
+
+
+@pytest.mark.parametrize("raw_type, label, reason_part", [
+    ("HD_QRCODE_Plugin", "二维码", "IsLcdDevice"),
+    ("HD_Web_Plugin", "HTML", "web_plugin.cpp:44"),
+    ("HD_HDMI_IN_Plugin", "HDMI IN", "hdmiin_plugin.cpp:49"),
+    ("HD_LIVESTREAM_Plugin", "流媒体", "LiveStream_plugin.cpp:36"),
+])
+def test_prepare_linux_rejects_unsupported_plugin_with_context_and_reason(
+        tmp_path, raw_type, label, reason_part):
+    boo = tmp_path / "unsupported.boo"
+    boo.write_text(_linux_boo(
+        raw_type, scene_name="节目2", area_name="二维码1", widget_name="二维码2"),
+        encoding="utf-8")
+    with pytest.raises(ProtocolProgramError) as err:
+        prepare_linux_program(str(boo), device_model="C08L")
+    assert err.value.stage == "解析节目"
+    msg = err.value.message
+    assert "节目『节目2』" in msg and "区域『二维码1』" in msg and "控件『二维码2』" in msg
+    assert label in msg and raw_type in msg and reason_part in msg
+    assert "不支持" in msg
+
+
+def test_prepare_linux_unknown_plugin_rejected_with_confirm_hint(tmp_path):
+    boo = tmp_path / "unknown.boo"
+    boo.write_text(_linux_boo("HD_FancyWidget_Plugin"), encoding="utf-8")
+    with pytest.raises(ProtocolProgramError) as err:
+        prepare_linux_program(str(boo))
+    msg = err.value.message
+    assert "HD_FancyWidget_Plugin" in msg and "需真机确认" in msg
+    assert "控件『控件1』" in msg
+
+
+def test_prepare_linux_text_injects_showtext_when_page_images_absent(tmp_path):
+    play = base64.b64encode("Linux文本测试".encode("utf-8")).decode()
+    boo = tmp_path / "text.boo"
+    boo.write_text(_linux_boo(
+        "HD_Text_Plugin",
+        widget_attrs=f'<Attribute Name="PlayText">{play}</Attribute>',
+        widget_lists='<List Name="__FileList__" Index="-1"/>'), encoding="utf-8")
+    prepared = prepare_linux_program(str(boo))
+    try:
+        assert prepared.asset_files == []
+        rebuilt = ElementTree.parse(prepared.files[-1].local_path).getroot()
+        node = next(n for n in rebuilt.iter("Node") if n.get("Type") == "HD_Text_Plugin")
+        attrs = {c.get("Name"): (c.text or "").strip() for c in node if c.tag == "Attribute"}
+        assert attrs["ShowText"] == "Linux文本测试"
+    finally:
+        _cleanup(prepared)
+
+
+def test_prepare_linux_clock_and_animation_require_source_assets(tmp_path):
+    clock = tmp_path / "clock.boo"
+    clock.write_text(_linux_boo(
+        "HD_Clock_Plugin", widget_attrs='<Attribute Name="ClockType">1</Attribute>'),
+        encoding="utf-8")
+    with pytest.raises(ProtocolProgramError) as err:
+        prepare_linux_program(str(clock))
+    assert err.value.stage == "校验素材"
+    assert "HD_Clock_Plugin" in err.value.message
+    assert "缺少 Linux 运行期源图素材" in err.value.message
+
+    anim = tmp_path / "anim.boo"
+    anim.write_text(_linux_boo(
+        "HD_animationText_Plugin", widget_attrs='<Attribute Name="Text">动画</Attribute>'),
+        encoding="utf-8")
+    with pytest.raises(ProtocolProgramError) as err:
+        prepare_linux_program(str(anim))
+    assert err.value.stage == "校验素材"
+    assert "PathData" in err.value.message and "DescentVector" in err.value.message
+
+
+def test_prepare_linux_clock_weather_rewrite_source_images(tmp_path):
+    asset = tmp_path / "src.png"
+    asset.write_bytes(b"clock-source")
+    md5 = hashlib.md5(b"clock-source").hexdigest()
+    boo = tmp_path / "clock_ok.boo"
+    boo.write_text(_linux_boo(
+        "HD_Clock_Plugin",
+        widget_attrs='<Attribute Name="ClockType">1</Attribute>',
+        widget_lists=(
+            '<List Name="__FileList__" Index="-1">'
+            f'<ListItem FileName="{asset.as_posix()}" FileKey="_timeNumber" MD5="{md5}"/>'
+            '</List>')), encoding="utf-8")
+    prepared = prepare_linux_program(str(boo))
+    try:
+        assert [a.name for a in prepared.asset_files] == [f"{md5}.png"]
+        rebuilt = ElementTree.parse(prepared.files[-1].local_path).getroot()
+        item = next(rebuilt.iter("ListItem"))
+        assert item.get("FileName") == f"{md5}.png" and item.get("MD5") == md5
+    finally:
+        _cleanup(prepared)

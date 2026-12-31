@@ -3,7 +3,9 @@
 
 """协议截图后台线程（预览窗口用：重新获取一张屏幕截图）。
 
-只走协议通道（ReadBack ScreenShot），不回落 adb —— 与「预览截图」的既定口径一致。
+按设备型号自动分流（由 :meth:`ScreenshotService.capture_protocol_only` 判定）：
+Android → ``ReadBack ScreenShot``；Linux 常规系列 → ``GetScreenshot2``
+（HSDKProtocol，TCP 10001）。只走协议通道、不回落 adb。
 """
 
 from PySide6.QtCore import QThread, Signal

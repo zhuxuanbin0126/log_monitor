@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import html as html_module
 import os
 import posixpath
 import re
@@ -59,6 +60,102 @@ ARCHIVE_SUFFIXES = (".tar.gz", ".tgz", ".tar")
 SSH_IMPORT_ARCHIVE = "project.tar.gz"
 SSH_COMMAND_TIMEOUT = 120.0
 """SSH 导入时解压/改写/sync 等命令的超时（秒）"""
+
+STRUCTURAL_NODE_TYPES = frozenset({
+    "HD_Controller_Plugin", "HD_OrdinaryScene_Plugin", "HD_Frame_Plugin",
+})
+
+LINUX_SUPPORTED_PLUGIN_TYPES: Dict[str, str] = {
+    "HD_Video_Plugin": "视频",
+    "HD_Photo_Plugin": "图片",
+    "HD_Text_Plugin": "多行文本",
+    "HD_SingleLineText_Plugin": "单行文本",
+    "HD_Clock_Plugin": "时钟",
+    "HD_CALENDAR_Plugin": "农历",
+    "HD_Time_Plugin": "计时",
+    "HD_Weather_Plugin": "天气",
+    "HD_Sensor_Plugin": "传感器",
+    "HD_animationText_Plugin": "动画字",
+    "HD_Neon_Plugin": "霓虹",
+    "HD_TABLE_Plugin": "表格",
+    "HD_EWATCH_Plugin": "电子表",
+    "HD_DynamicData_Plugin": "动态数据",
+    "HD_Document_Plugin": "文档",
+    "HD_WPS_Plugin": "WPS",
+    "HD_Text3D_Plugin": "3D文字",
+    "HD_NetworkData_Plugin": "网络数据",
+    "HD_Modbus_Plugin": "Modbus",
+    "HD_Humidity_Plugin": "湿度",
+    "HD_Temperature_Plugin": "温度",
+}
+"""常规系列（Linux）BoxPlayer 可加载的 boo 插件类型（参考源码 + 设备插件目录）。
+
+依据：
+- X:\\HDPlayer\\*_plugin\\*_plugin.cpp 的 ``SuportController``（默认返回 true；
+  video 仅排除 D05/D06；document 仅排除 QF4；animationText/neon 仅排除 QF4；
+  sensor 仅排除 H4K；weather/calendar/ewatch/clock/time/table/dynamicdata 等无限制）；
+- C08L 真机 ``/root/Box/BoxPlayer/plugins/`` 实际带 ``.so``：video/photo/text/
+  singlelinetext/clock/Calendar/time/weather/sensor/animationText/neon/table/ewatch/
+  DynamicData/document/wps/NetworkData/modbus/humidity/temperatures/test3d。
+"""
+
+LINUX_UNSUPPORTED_PLUGIN_TYPES: Dict[str, Tuple[str, str]] = {
+    "HD_QRCODE_Plugin": (
+        "二维码",
+        "参考 X:\\HDPlayer\\QRCode_plugin\\qrcode_plugin.cpp:36 SuportController 仅当 "
+        "HAppConfig::IsLcdDevice(controller_name) 为真（安卓 LCD 系列）才支持；常规系列 "
+        "Linux（C08L/C16L/D16/D36/Q910）为 false；C08L 设备 /root/Box/BoxPlayer/plugins "
+        "亦无 libQRCode_plugin.so",
+    ),
+    "HD_LIVESTREAM_Plugin": (
+        "流媒体",
+        "参考 X:\\HDPlayer\\LiveStream_plugin\\LiveStream_plugin.cpp:36 SuportController "
+        "仅 HAppConfig::IsLcdDevice(controller_name)（安卓 LCD 系列）；常规系列 Linux "
+        "不支持，设备插件目录无 libLiveStream_plugin.so",
+    ),
+    "HD_Web_Plugin": (
+        "HTML",
+        "参考 X:\\HDPlayer\\web_plugin\\web_plugin.cpp:44 SuportController 仅 "
+        "A4/A5/A6/B6 或 HAppConfig::GetLCEDeviceType()（安卓系列）返回 true；常规系列 "
+        "Linux 不支持，设备插件目录无 libweb_plugin.so",
+    ),
+    "HD_HDMI_IN_Plugin": (
+        "HDMI IN",
+        "参考 X:\\HDPlayer\\hdmiin_plugin\\hdmiin_plugin.cpp:49 SuportController 仅 "
+        "A4/A5/A6/B6 或 HAppConfig::GetLCEDeviceType()（安卓系列）返回 true；常规系列 "
+        "Linux 不支持，设备插件目录无 libhdmiin_plugin.so",
+    ),
+    "HD_BUTTON_Plugin": (
+        "按键",
+        "参考 X:\\HDPlayer\\Button_plugin\\button_plugin.cpp:36 SuportController 仅 "
+        "HAppConfig::IsLcdDevice(controller_name)（安卓 LCD 系列）；常规系列 Linux "
+        "不支持，设备插件目录无 libButton_plugin.so",
+    ),
+    "HD_Sample_Plugin": (
+        "示例",
+        "参考 X:\\HDPlayer\\Sample_plugin 为示例节目模板插件，源码未找到 Linux "
+        "BoxPlayer 渲染实现；设备插件目录无 libSample_plugin.so（源码未找到，需真机确认）",
+    ),
+}
+
+REQUIRED_PLUGIN_ASSETS: Dict[str, Tuple[str, ...]] = {
+    "HD_Photo_Plugin": ("photo",),
+    "HD_Video_Plugin": ("video",),
+    "HD_TABLE_Plugin": ("table",),
+    "HD_animationText_Plugin": ("pathdata", "descentvector"),
+}
+"""各插件在 ``__FileList__`` 中明确按 key 定位的必选素材（大小写不敏感）。
+
+- Photo/Video：参考 photo_node.cpp / video_node.cpp Generator 产出的源素材；
+- Table：table_node.cpp Generator 产出页面图（未列 key 时按首项兜底）；
+- AnimationText：animationtext_node.cpp:1237 InitPainterPath 读取 PathData/DescentVector；
+- Clock/Calendar/Time/Weather/Sensor：参考对应插件 Generator 生成的源图（linux 运行期
+  读取；Clock/Calendar 的 AllFileExists 还会逐 key 校验存在）；
+- EWatch/Neon：Linux 运行期按 boo 属性自绘（无 FileList 必需素材）。
+"""
+
+_CLOCK_PICTURE_KEYS = ("_dial", "_hourhand", "_minutehand", "_secondhand", "_centerdot")
+_TEXT_PAGE_KEYS = frozenset({"text", "singlelinetext", "dynamicdata"})
 
 
 @dataclass
@@ -164,12 +261,274 @@ def _resolve_source(raw: str, boo_dir: str, declared_md5: str = "") -> Optional[
     for candidate in candidates:
         if candidate and os.path.isfile(candidate):
             return candidate
+    # 参考实现 Table 页面图由 HDPlayer 生成在 outputpath/Table/<md5>.png；导出 boo 只带
+    # 制作机绝对路径，跨机器时按同名缓存兜底（只读缓存，不修改源文件）
+    base = posixpath.basename((path or "").replace("\\", "/"))
+    local_app = os.environ.get("LOCALAPPDATA", "")
+    if base and local_app and os.path.isdir(local_app):
+        try:
+            entries = os.listdir(local_app)
+        except OSError:
+            entries = []
+        for entry in entries:
+            if not entry.lower().startswith("hdplayer"):
+                continue
+            for cached in (
+                    os.path.join(local_app, entry, "HDPlayer", "outputpath", "Table", base),
+                    os.path.join(local_app, entry, "outputpath", "Table", base)):
+                if os.path.isfile(cached):
+                    return cached
     return None
 
 
 def _ext_of(path: str, fallback_name: str = "") -> str:
     ext = os.path.splitext(path)[1] or os.path.splitext(fallback_name)[1]
     return ext or ".bin"
+
+
+def _set_or_add_attribute(node: ElementTree.Element, name: str, value: str) -> None:
+    for child in node:
+        if child.tag == "Attribute" and child.get("Name") == name:
+            child.text = value
+            return
+    attr = ElementTree.Element("Attribute")
+    attr.set("Name", name)
+    attr.text = value
+    node.insert(0, attr)
+
+
+def _iter_program_widgets(root: ElementTree.Element):
+    """遍历每个节目下的控件节点，产出 ``(节目名, 区域名, 控件节点, 原始插件类型)``。"""
+    parents = _parent_map(root)
+    index = 0
+    for program in root:
+        if program.tag != "Node" or program.get("Type") != "HD_OrdinaryScene_Plugin":
+            continue
+        index += 1
+        program_name = _attr_map(program).get("__NAME__", "") or f"节目{index}"
+        for node in program.iter("Node"):
+            if node is program:
+                continue
+            raw_type = (node.get("Type") or "").strip()
+            if raw_type in STRUCTURAL_NODE_TYPES or not raw_type:
+                continue
+            area_name = program_name
+            current = parents.get(node)
+            while current is not None and current is not program:
+                if current.get("Type") == "HD_Frame_Plugin":
+                    area_name = _attr_map(current).get("__NAME__", "") or "未命名区域"
+                    break
+                current = parents.get(current)
+            yield program_name, area_name, node, raw_type
+
+
+def validate_linux_plugins(root: ElementTree.Element) -> None:
+    """按常规系列 Linux 支持面校验插件；不支持时明确到节目/区域/控件/原因并阻止下发。"""
+    issues: List[str] = []
+    for program_name, area_name, node, raw_type in _iter_program_widgets(root):
+        if raw_type in LINUX_SUPPORTED_PLUGIN_TYPES:
+            continue
+        widget_name = _attr_map(node).get("__NAME__", "") or "未命名控件"
+        prefix = (f"节目『{program_name}』/ 区域『{area_name}』/ "
+                  f"控件『{widget_name}』")
+        if raw_type in LINUX_UNSUPPORTED_PLUGIN_TYPES:
+            label, reason = LINUX_UNSUPPORTED_PLUGIN_TYPES[raw_type]
+            issues.append(f"{prefix}（{label}，{raw_type}）：不支持 — {reason}")
+        else:
+            issues.append(
+                f"{prefix}（未知插件，{raw_type}）：不支持 — X:\\HDPlayer\\hcommon\\"
+                f"hd_plugin_type.h 未定义该类型或参考源码未找到对应插件实现/"
+                f"SuportController，需真机确认；为避免设备静默丢弃控件，解析阶段已拒绝下发")
+    if issues:
+        suffix = f" …共 {len(issues)} 项" if len(issues) > 6 else ""
+        raise ProtocolProgramError(
+            "解析节目",
+            "存在常规系列（Linux）不支持的插件: " + "；".join(issues[:6]) + suffix)
+
+
+def _linux_base64_text(raw: str) -> str:
+    text = (raw or "").strip()
+    if not text:
+        return ""
+    try:
+        return base64.b64decode(text).decode("utf-8", errors="replace")
+    except (ValueError, TypeError):
+        return raw
+
+
+def _linux_qt_html_to_text(attrs: Dict[str, str]) -> str:
+    """参考 HTextEffectNode::IconvHtmlToText（Qt 剪贴板富文本 base64 → 纯文本）。"""
+    raw = attrs.get("Html", "")
+    if not raw:
+        return ""
+    try:
+        mem = base64.b64decode(raw)
+    except (ValueError, TypeError):
+        mem = b""
+    marker = b"9 1 0 8 0 0"
+    start = mem.find(marker)
+    if start >= 0:
+        mem = mem[start:]
+    out = bytearray()
+    while mem:
+        idx = mem.find(b"\r\n")
+        if idx == -1:
+            end = mem.rfind(b")")
+            if end != -1:
+                out.extend(mem[:end])
+            break
+        chunk = mem[:idx]
+        end = chunk.rfind(b")")
+        if end != -1:
+            out.extend(chunk[:end])
+        mem = mem[idx + 2:]
+    try:
+        return bytes(out).decode("utf-16-le", errors="replace")
+    except (UnicodeDecodeError, ValueError):
+        return ""
+
+
+def _strip_html_text(raw_html: str) -> str:
+    text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", raw_html, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = html_module.unescape(text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _looks_like_html(text: str) -> bool:
+    lowered = (text or "").lstrip().lower()
+    return lowered.startswith("<!doctype") or lowered.startswith("<html") or "<body" in lowered or "<span" in lowered
+
+
+def _linux_plain_text(attrs: Dict[str, str]) -> str:
+    """从 boo 文本属性提取设备可原生绘制的 ``ShowText`` 纯文本。
+
+    参考 HTextEffectNode::GetImage() 非 Windows 分支优先读取 ``ShowText`` 由 BoxPlayer
+    端 QPainter 实时绘制；未生成/未携带页图的 boo 用 PlayText（base64）或 Html 还原。
+    """
+    play_text = attrs.get("PlayText", "")
+    if play_text:
+        decoded = _linux_base64_text(play_text)
+        cleaned = decoded.replace("\u2029", "\n").strip("\x00")
+        if cleaned.strip():
+            return cleaned
+    html = attrs.get("Html", "")
+    if html:
+        from_qt = _linux_qt_html_to_text(attrs)
+        if from_qt.strip():
+            return from_qt.replace("\u2029", "\n").strip("\x00")
+        decoded = _linux_base64_text(html)
+        text = _strip_html_text(decoded)
+        if text:
+            return text
+    return ""
+
+
+def _node_file_items(node: ElementTree.Element) -> List[Tuple[ElementTree.Element, str, str, str]]:
+    """返回节点下 ``__FileList__`` 的 ``(item 元素, FileName, FileKey, MD5)`` 列表。"""
+    out: List[Tuple[ElementTree.Element, str, str, str]] = []
+    for child in node:
+        if child.tag != "List" or child.get("Name") != "__FileList__":
+            continue
+        for item in child:
+            if item.tag != "ListItem":
+                continue
+            raw_name = (item.get("FileName") or "").strip()
+            file_key = (item.get("FileKey") or "").strip()
+            declared = (item.get("MD5") or "").strip().lower()
+            out.append((item, raw_name, file_key, declared))
+    return out
+
+
+def _select_linux_asset_items(raw_type: str, attrs: Dict[str, str],
+                              items: List[Tuple[ElementTree.Element, str, str, str]],
+                              node: ElementTree.Element, context: str, boo_dir: str
+                              ) -> Tuple[List[Tuple[ElementTree.Element, str, str, str]], bool]:
+    """按常规系列 Linux 插件素材引用规则筛选需要下发/改写的 FileList 项。
+
+    返回 ``(保留项, 是否忽略清单声明 md5 校验)``；对 Text/SingleLineText/DynamicData
+    在无页图时按参考 ``ShowText`` 原生绘制分支回填 ShowText。
+    """
+    def key_of(item):
+        return (item[2] or "").strip().lower()
+
+    valid_items = [it for it in items if it[1] and key_of(it) != "volume"]
+    if raw_type in ("HD_Controller_Plugin", "HD_OrdinaryScene_Plugin", "HD_Frame_Plugin"):
+        return valid_items, False
+    if raw_type == "HD_Photo_Plugin":
+        kept = [it for it in valid_items if key_of(it) in ("", "photo", "photosource")]
+        if not kept:
+            raise ProtocolProgramError(
+                "校验素材", f"{context}: 图片控件缺少 FileList(Photo) 源素材（参考 photo_node.cpp Generator）")
+        return kept, False
+    if raw_type == "HD_Video_Plugin":
+        kept = [it for it in valid_items if key_of(it) in ("", "video")]
+        if not kept:
+            raise ProtocolProgramError(
+                "校验素材", f"{context}: 视频控件缺少 FileList(Video) 源素材（参考 video_node.cpp Generator）")
+        return kept, False
+    if raw_type in ("HD_Text_Plugin", "HD_SingleLineText_Plugin", "HD_DynamicData_Plugin"):
+        show_text = (attrs.get("ShowText") or "").strip()
+        if show_text and _looks_like_html(show_text):
+            plain = _strip_html_text(show_text)
+            if plain:
+                _set_or_add_attribute(node, "ShowText", plain)
+            return [], False
+        if show_text:
+            return [], False
+        page_items = [it for it in valid_items if key_of(it) in _TEXT_PAGE_KEYS]
+        if page_items and all(
+                _resolve_source(raw_name, boo_dir, declared)
+                for _item, raw_name, _key, declared in page_items):
+            return page_items, False
+        # 无页图或页图缺失（制作机绝对路径）时，按参考 GetImage() 非 Windows 分支
+        # 回填 ShowText，让 Linux BoxPlayer 用 QPainter 原生绘制文字
+        plain = _linux_plain_text(attrs)
+        if plain:
+            _set_or_add_attribute(node, "ShowText", plain)
+            return [], False
+        if page_items:
+            return page_items, False
+        return [], False
+    if raw_type in ("HD_Clock_Plugin", "HD_CALENDAR_Plugin", "HD_Time_Plugin",
+                    "HD_WEATHER_Plugin", "HD_SENSOR_Plugin"):
+        # Linux 常规系列运行时由这些插件读取 __FileList__ 中的源图（时钟/农历
+        # AllFileExists 逐 key 校验文件存在；天气/传感器/计时渲染时按 key 取图），
+        # 参考 X:\HDPlayer\{clock,Calendar,time,weather,sensor}_plugin Generator 在
+        # Windows 端生成并写入 boo。必须随程序提供，不能当预览图丢弃。
+        if not valid_items:
+            raise ProtocolProgramError(
+                "校验素材",
+                f"{context}: 缺少 Linux 运行期源图素材（参考 "
+                f"X:\\HDPlayer\\{raw_type.replace('HD_', '').replace('_Plugin', '').lower()}_plugin "
+                f"Generator 生成并写入 __FileList__；源码未找到纯 Python 等价绘制方式，需真机确认）")
+        return valid_items, False
+    if raw_type == "HD_EWATCH_Plugin":
+        return [], False
+    if raw_type == "HD_Neon_Plugin":
+        return [it for it in valid_items
+                if key_of(it) in ("neonelepicpath", "neonmulipicpath", "imagepath")], False
+    if raw_type == "HD_animationText_Plugin":
+        kept = [it for it in valid_items
+                if key_of(it) in ("pathdata", "descentvector", "fillimage", "neongifpath")]
+        present_keys = {key_of(it) for it in kept}
+        missing_keys = [key for key in REQUIRED_PLUGIN_ASSETS["HD_animationText_Plugin"]
+                        if key not in present_keys]
+        if missing_keys:
+            raise ProtocolProgramError(
+                "校验素材",
+                f"{context}: 动画字缺少必需素材 {', '.join(missing_keys)}（参考 "
+                f"X:\\HDPlayer\\animationText_plugin\\animationtext_node.cpp:698 Generator "
+                f"在 Windows 端生成 PathData/DescentVector；本项目未实现该二进制生成，"
+                f"需随工程提供，源码未找到纯 Python 等价生成方式，需真机确认）")
+        return kept, False
+    if raw_type == "HD_TABLE_Plugin":
+        kept = [it for it in valid_items if key_of(it) == "table" or not key_of(it)]
+        if not kept:
+            raise ProtocolProgramError(
+                "校验素材", f"{context}: 表格控件缺少 FileList(Table) 页面图素材（参考 table_node.cpp Generator）")
+        return kept, True
+    return valid_items, False
 
 
 def _apply_device_model(root: ElementTree.Element, device_model: str) -> None:
@@ -284,83 +643,97 @@ def prepare_linux_program(path: str, *, device_model: str = "",
         for index, program in enumerate(program_nodes, start=1):
             name = _attr_map(program).get("__NAME__", "") or f"节目{index}"
             program_names.append(name)
+        validate_linux_plugins(root)
 
         boo_dir = os.path.dirname(os.path.abspath(boo_path))
         parents = _parent_map(root)
+        contexts: Dict[int, str] = {}
+        for prog_name, area_name, widget, raw_type in _iter_program_widgets(root):
+            widget_name = _attr_map(widget).get("__NAME__", "") or "未命名控件"
+            contexts[id(widget)] = (
+                f"节目『{prog_name}』/ 区域『{area_name}』/ 控件『{widget_name}』({raw_type})")
         assets_by_name: Dict[str, ProgramFile] = {}
         asset_order: List[str] = []
         missing: List[str] = []
         mismatches: List[str] = []
         for node in root.iter("Node"):
-            file_lists = [
-                child for child in node
-                if child.tag == "List" and child.get("Name") == "__FileList__"
-            ]
-            if not file_lists:
+            raw_type = (node.get("Type") or "").strip()
+            is_structural = raw_type in STRUCTURAL_NODE_TYPES
+            if not is_structural and id(node) not in contexts:
+                continue
+            items = _node_file_items(node)
+            if not items:
+                if not is_structural:
+                    _select_linux_asset_items(
+                        raw_type, _attr_map(node), items, node,
+                        contexts[id(node)], boo_dir)
                 continue
             node_attrs = _attr_map(node)
             widget_md5 = (node_attrs.get("FileMd5") or "").strip().lower()
-            for file_list in file_lists:
-                for item in file_list:
-                    if item.tag != "ListItem":
-                        continue
-                    raw_name = (item.get("FileName") or "").strip()
-                    file_key = (item.get("FileKey") or "").strip()
-                    if not raw_name or file_key.lower() == "volume":
-                        continue
-                    if _is_remote_reference(raw_name):
-                        continue
-                    declared = (item.get("MD5") or "").strip().lower() or widget_md5
-                    source = _resolve_source(raw_name, boo_dir, declared)
-                    if not source:
-                        missing.append(f"{os.path.basename(raw_name)}（boo 引用路径: {raw_name}）")
-                        continue
-                    actual_md5 = _md5_file(source)
-                    actual_size = os.path.getsize(source)
-                    if declared and declared != actual_md5:
-                        mismatches.append(
-                            f"{os.path.basename(raw_name)} md5 与 boo 清单不一致："
-                            f"清单 {declared}，本地 {actual_md5}（{raw_name}）")
-                        continue
+            context = contexts.get(id(node), f"节目工程节点 {raw_type}")
+            if is_structural:
+                kept = [it for it in items
+                        if it[1] and (it[2] or "").strip().lower() != "volume"]
+                ignore_declared = False
+            else:
+                kept, ignore_declared = _select_linux_asset_items(
+                    raw_type, node_attrs, items, node, context, boo_dir)
+            for item, raw_name, file_key, item_md5 in kept:
+                if not raw_name or _is_remote_reference(raw_name):
+                    continue
+                declared = item_md5 or widget_md5
+                source = _resolve_source(raw_name, boo_dir, declared)
+                if not source:
+                    missing.append(
+                        f"{context}: {os.path.basename(raw_name)} 不存在"
+                        f"（boo 引用路径: {raw_name}）")
+                    continue
+                actual_md5 = _md5_file(source)
+                actual_size = os.path.getsize(source)
+                if declared and not ignore_declared and declared != actual_md5:
+                    mismatches.append(
+                        f"{context}: {os.path.basename(raw_name)} md5 与 boo 清单不一致："
+                        f"清单 {declared}，本地 {actual_md5}（{raw_name}）")
+                    continue
 
-                    out_md5 = actual_md5
-                    out_size = actual_size
-                    out_ext = _ext_of(source, raw_name)
-                    source_for_copy = source
-                    if tile_sample and is_sample_image_md5(actual_md5) and file_key.lower() == "photo":
-                        width, height = _area_size(parents, node)
-                        if width <= 0 or height <= 0:
-                            raise ProtocolProgramError(
-                                "校验素材",
-                                f"示例图 {os.path.basename(raw_name)} 无法确定所在区域尺寸")
-                        try:
-                            with open(source, "rb") as handle:
-                                baked = tile_png_bytes(handle.read(), width, height)
-                        except Exception as exc:  # pylint: disable=broad-except
-                            raise ProtocolProgramError(
-                                "校验素材",
-                                f"示例图 {os.path.basename(raw_name)} 平铺渲染失败: {exc}") from exc
-                        out_md5 = _md5_bytes(baked)
-                        out_size = len(baked)
-                        out_ext = ".png"
-                        source_for_copy = os.path.join(temp_dir, f"{out_md5}.png")
-                        with open(source_for_copy, "wb") as handle:
-                            handle.write(baked)
+                out_md5 = actual_md5
+                out_size = actual_size
+                out_ext = _ext_of(source, raw_name)
+                source_for_copy = source
+                if tile_sample and is_sample_image_md5(actual_md5) and file_key.lower() == "photo":
+                    width, height = _area_size(parents, node)
+                    if width <= 0 or height <= 0:
+                        raise ProtocolProgramError(
+                            "校验素材",
+                            f"{context}: 示例图 {os.path.basename(raw_name)} 无法确定所在区域尺寸")
+                    try:
+                        with open(source, "rb") as handle:
+                            baked = tile_png_bytes(handle.read(), width, height)
+                    except Exception as exc:  # pylint: disable=broad-except
+                        raise ProtocolProgramError(
+                            "校验素材",
+                            f"{context}: 示例图 {os.path.basename(raw_name)} 平铺渲染失败: {exc}") from exc
+                    out_md5 = _md5_bytes(baked)
+                    out_size = len(baked)
+                    out_ext = ".png"
+                    source_for_copy = os.path.join(temp_dir, f"{out_md5}.png")
+                    with open(source_for_copy, "wb") as handle:
+                        handle.write(baked)
 
-                    out_name = f"{out_md5}{out_ext}"
-                    dest = os.path.join(out_dir, out_name)
-                    if not os.path.exists(dest):
-                        shutil.copyfile(source_for_copy, dest)
-                    item.set("MD5", out_md5)
-                    item.set("FileName", out_name)
-                    item.set("FileSize", str(out_size))
-                    if widget_md5:
-                        _set_widget_attribute(node, "FileMd5", out_md5)
-                    if out_name not in assets_by_name:
-                        assets_by_name[out_name] = ProgramFile(
-                            name=out_name, local_path=dest,
-                            md5=out_md5, size=out_size)
-                        asset_order.append(out_name)
+                out_name = f"{out_md5}{out_ext}"
+                dest = os.path.join(out_dir, out_name)
+                if not os.path.exists(dest):
+                    shutil.copyfile(source_for_copy, dest)
+                item.set("MD5", out_md5)
+                item.set("FileName", out_name)
+                item.set("FileSize", str(out_size))
+                if widget_md5:
+                    _set_widget_attribute(node, "FileMd5", out_md5)
+                if out_name not in assets_by_name:
+                    assets_by_name[out_name] = ProgramFile(
+                        name=out_name, local_path=dest,
+                        md5=out_md5, size=out_size)
+                    asset_order.append(out_name)
 
         if missing:
             raise ProtocolProgramError(

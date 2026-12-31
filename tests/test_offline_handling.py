@@ -99,6 +99,32 @@ def test_linux_start_count_requires_ssh_precheck(monkeypatch):
     assert task.done == [device]
 
 
+def test_linux_screenshot_skips_ssh_precheck(monkeypatch):
+    """Linux 截图走 10001 GetScreenshot2 协议，派发前不做 SSH 预检。"""
+    task = _GlobalTaskStub()
+    monkeypatch.setattr(sqm, "GLOBAL_TASK", task)
+
+    def fail_precheck(*_args, **_kwargs):
+        raise AssertionError("Linux 截图不应触发 SSH 预检")
+
+    monkeypatch.setattr(sqm.ssh_service, "ensure_ssh_available", fail_precheck)
+    assert "screenshot" in sqm.SerialQueryManager.LINUX_PROTOCOL_ONLY_TYPES
+    manager = _parallel_manager("screenshot")
+    dispatched = []
+    monkeypatch.setattr(
+        manager, "_process_single_device",
+        lambda *args, **kwargs: dispatched.append((args, kwargs)))
+    device = ("C08L-00-A0920", "192.168.81.110", "pwd", "Linux")
+
+    manager._process_parallel([device], 1, 1)
+
+    assert dispatched == [
+        (("C08L-00-A0920", "192.168.81.110", "pwd", "Linux"), {"needs_adb": False})
+    ]
+    assert task.done == [device]
+    assert manager.offline_devices == []
+
+
 def test_probe_reports_offline_when_no_port_answers(monkeypatch):
     _patch_create(monkeypatch, open_port=None)      # 所有端口都失败
 
